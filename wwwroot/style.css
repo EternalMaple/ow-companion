@@ -77,6 +77,22 @@ html, body {
 .pill.ok { color: #86efac; border-color: #166534; background: #142a1e; }
 .pill.warn { color: #fde047; border-color: #854d0e; background: #2b2110; }
 .pill.err { color: #fca5a5; border-color: #991b1b; background: #2d1619; }
+.pill-version {
+  font-family: inherit;
+  cursor: pointer;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--muted);
+  transition: border-color 0.15s, color 0.15s;
+}
+.pill-version:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--text);
+}
+.pill-version:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
 
 .btn {
   border: 1px solid var(--border); background: #243047; color: var(--text);

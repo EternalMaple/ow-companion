@@ -30,6 +30,7 @@ public sealed class LocalApiServer : IDisposable
     private readonly DashenStatsClient _dashenClient;
     private readonly bool _ownsDashenClient;
     private readonly Func<DashenCredential?> _openDashenAuth;
+    private readonly Func<CancellationToken, Task<UpdateCheckResult>>? _checkForUpdate;
     private readonly HttpListener _listener = new();
     private readonly CancellationTokenSource _cts = new();
     private Task? _listenTask;
@@ -46,7 +47,8 @@ public sealed class LocalApiServer : IDisposable
         Action<string[]> copyFilesToClipboard,
         DashenCredentialStore? dashenStore = null,
         DashenStatsClient? dashenClient = null,
-        Func<DashenCredential?>? openDashenAuth = null)
+        Func<DashenCredential?>? openDashenAuth = null,
+        Func<CancellationToken, Task<UpdateCheckResult>>? checkForUpdate = null)
     {
         _owConfig = owConfig;
         _store = store;
@@ -58,6 +60,7 @@ public sealed class LocalApiServer : IDisposable
         _ownsDashenClient = dashenClient == null;
         _dashenClient = dashenClient ?? new DashenStatsClient();
         _openDashenAuth = openDashenAuth ?? (() => null);
+        _checkForUpdate = checkForUpdate;
 
         Port = FindFreePort();
         _listener.Prefixes.Add(BaseUrl);
@@ -164,8 +167,11 @@ public sealed class LocalApiServer : IDisposable
                 var ff = FfmpegService.ResolveFfmpegPath(settings.CustomFfmpegPath);
                 var includeVideos = string.Equals(req.QueryString["includeVideos"], "true", StringComparison.OrdinalIgnoreCase);
                 var status = _owConfig.GetStatus(settings, ff, scanVideos: !includeVideos);
+                using var updateSvc = new UpdateService();
                 var response = new StatusResponse
                 {
+                    AppVersion = updateSvc.GetCurrentVersion(),
+                    AppEdition = updateSvc.Edition,
                     Status = status,
                     Settings = settings,
                     Heroes = HeroParser.CanonicalHeroes,
@@ -182,6 +188,66 @@ public sealed class LocalApiServer : IDisposable
                     status.TotalSizeBytes = response.Videos.Sum(video => video.SizeBytes);
                 }
                 await WriteJsonAsync(res, 200, response, ct);
+                break;
+            }
+            case ("POST", "/api/update/check"):
+            {
+                if (_checkForUpdate != null)
+                {
+                    var checkResult = await _checkForUpdate(ct);
+                    await WriteJsonAsync(res, 200, checkResult, ct);
+                    return;
+                }
+
+                using var updateSvc = new UpdateService();
+                var currentVersion = updateSvc.GetCurrentVersion();
+                var edition = updateSvc.Edition;
+                UpdateCheckResult fallbackResult;
+                try
+                {
+                    var update = await updateSvc.CheckLatestAsync(ct);
+                    fallbackResult = update == null
+                        ? new UpdateCheckResult
+                        {
+                            Ok = true,
+                            HasUpdate = false,
+                            CurrentVersion = currentVersion,
+                            Edition = edition,
+                            LatestVersion = currentVersion,
+                            Message = $"当前已是最新版本（v{currentVersion} · {edition}）"
+                        }
+                        : new UpdateCheckResult
+                        {
+                            Ok = true,
+                            HasUpdate = true,
+                            CurrentVersion = update.CurrentVersion,
+                            Edition = update.Edition,
+                            LatestVersion = update.Version,
+                            TagName = update.TagName,
+                            Message = $"发现新版本 {update.TagName}。"
+                        };
+                }
+                catch (OperationCanceledException)
+                {
+                    fallbackResult = new UpdateCheckResult
+                    {
+                        Ok = false,
+                        CurrentVersion = currentVersion,
+                        Edition = edition,
+                        Message = "已取消检查更新。"
+                    };
+                }
+                catch (Exception ex)
+                {
+                    fallbackResult = new UpdateCheckResult
+                    {
+                        Ok = false,
+                        CurrentVersion = currentVersion,
+                        Edition = edition,
+                        Message = $"检查更新失败：{ex.Message}"
+                    };
+                }
+                await WriteJsonAsync(res, 200, fallbackResult, ct);
                 break;
             }
             case ("GET", "/api/videos"):

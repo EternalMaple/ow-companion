@@ -25,6 +25,7 @@
     <div class="topbar-badges">
       <span class="pill" id="gameStatusPill">检测游戏状态中...</span>
       <span class="pill" id="ffmpegPill">FFmpeg 检测中...</span>
+      <button type="button" class="pill pill-version" id="appVersionPill" title="点击检查更新">v--</button>
     </div>
     <div class="topbar-actions">
       <button class="btn" id="btnQuickSwitchDir">切换目录</button>
@@ -779,6 +780,13 @@
         <div class="info-box cache-box">
           <div><strong>缩略图缓存：</strong><span id="setCacheInfo">统计中...</span></div>
           <button type="button" class="btn btn-sm" id="btnClearCache">清理缩略图缓存</button>
+        </div>
+        <div class="info-box cache-box" id="setUpdateBox">
+          <div>
+            <strong>软件版本：</strong><span id="setAppVersion">读取中...</span>
+            <div class="hint-text" id="setUpdateHint">启动后自动检查更新，也可随时手动检查。</div>
+          </div>
+          <button type="button" class="btn btn-sm" id="btnCheckUpdate">检查更新</button>
         </div>
       </div>
       <div class="modal-footer">

@@ -32,7 +32,10 @@ const state = {
   quickExportLastOutputPath: '',
   controlMemos: [],
   detectedBattleNetAccounts: [],
-  activeMemoId: ''
+  activeMemoId: '',
+  appVersion: '',
+  appEdition: '',
+  checkingUpdate: false
 };
 
 const $ = (id) => document.getElementById(id);
@@ -89,6 +92,8 @@ async function loadAll() {
     if (state.status?.activeVideoPath !== statusData.status.activeVideoPath) state.selectedIds.clear();
     state.status = statusData.status;
     state.settings = statusData.settings;
+    state.appVersion = (statusData.appVersion || statusData.status?.appVersion || '').trim();
+    state.appEdition = (statusData.appEdition || statusData.status?.appEdition || '').trim();
     state.heroes = statusData.heroes || [];
     state.maps = statusData.maps || [];
     state.presetTags = statusData.presetTags || [];
@@ -131,6 +136,20 @@ function renderTopbar() {
   } else {
     fp.className = 'pill err';
     fp.textContent = '未检测到 FFmpeg（仅支持无损改名导出）';
+  }
+
+  const verPill = $('appVersionPill');
+  const setVer = $('setAppVersion');
+  const ver = (state.appVersion || s.appVersion || '').replace(/^v/i, '');
+  const edition = state.appEdition || s.appEdition || '';
+  if (verPill) {
+    verPill.textContent = ver ? (edition ? `v${ver} · ${edition}` : `v${ver}`) : 'v--';
+    verPill.title = ver
+      ? `当前版本 v${ver}${edition ? `（${edition} 版）` : ''}，点击检查更新`
+      : '点击检查更新';
+  }
+  if (setVer) {
+    setVer.textContent = ver ? (edition ? `v${ver}（${edition} 版）` : `v${ver}`) : '未知版本';
   }
 }
 
@@ -1151,6 +1170,37 @@ async function refreshCacheInfo() {
     $('setCacheInfo').textContent = `${info.thumbCount} 张封面 · 占用 ${formatBytes(info.thumbSizeBytes)}`;
   } catch {
     $('setCacheInfo').textContent = '获取失败';
+  }
+}
+
+async function checkForAppUpdate() {
+  if (state.checkingUpdate) return;
+  state.checkingUpdate = true;
+  const btn = $('btnCheckUpdate');
+  const pill = $('appVersionPill');
+  const hint = $('setUpdateHint');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '检查中...';
+  }
+  if (pill) pill.disabled = true;
+  if (hint) hint.textContent = '正在连接 GitHub 检查最新版本...';
+  try {
+    const res = await api('/api/update/check', { method: 'POST' });
+    const msg = res?.message || '检查完成';
+    if (hint) hint.textContent = msg;
+    showToast(msg);
+  } catch (err) {
+    const msg = `检查更新失败：${err.message || '网络异常'}`;
+    if (hint) hint.textContent = msg;
+    showToast(msg);
+  } finally {
+    state.checkingUpdate = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '检查更新';
+    }
+    if (pill) pill.disabled = false;
   }
 }
 
@@ -4471,6 +4521,8 @@ document.addEventListener('DOMContentLoaded', () => {
     showToast(`已清理 ${res.removed || 0} 张缩略图缓存`);
     await refreshCacheInfo();
   };
+  $('btnCheckUpdate').onclick = checkForAppUpdate;
+  $('appVersionPill').onclick = checkForAppUpdate;
 
   document.addEventListener('keydown', (e) => {
     const playerOpen = !$('playerModal').classList.contains('hidden');

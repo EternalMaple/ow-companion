@@ -349,7 +349,16 @@ internal static class Program
                 _ => null,
                 clipboardWrites.Add,
                 dashenStore,
-                dashenClient);
+                dashenClient,
+                checkForUpdate: _ => Task.FromResult(new UpdateCheckResult
+                {
+                    Ok = true,
+                    HasUpdate = false,
+                    CurrentVersion = "1.2.0",
+                    Edition = "Lite",
+                    LatestVersion = "1.2.0",
+                    Message = "当前已是最新版本（v1.2.0 · Lite）"
+                }));
             server.Start();
 
             using var http = new HttpClient();
@@ -364,6 +373,30 @@ internal static class Program
                 || videosJson.Contains("cs2_replay.mp4")
                 || !videosJson.Contains("\"filteredOutCount\":1"))
                 throw new InvalidOperationException($"API response unexpected: {statusJson} | {videosJson}");
+
+            using (var statusDoc = JsonDocument.Parse(statusJson))
+            {
+                var statusRoot = statusDoc.RootElement;
+                var appVersion = statusRoot.GetProperty("appVersion").GetString();
+                var appEdition = statusRoot.GetProperty("appEdition").GetString();
+                if (appVersion != "1.2.0" || appEdition is not ("Lite" or "Full"))
+                    throw new InvalidOperationException($"Unexpected appVersion/appEdition in /api/status: {appVersion} / {appEdition}");
+            }
+
+            using (var updateCheckResp = http.PostAsync(
+                server.BaseUrl + "api/update/check",
+                new StringContent("{}", Encoding.UTF8, "application/json")).GetAwaiter().GetResult())
+            {
+                updateCheckResp.EnsureSuccessStatusCode();
+                var updateCheckJson = updateCheckResp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                using var updateCheckDoc = JsonDocument.Parse(updateCheckJson);
+                var uRoot = updateCheckDoc.RootElement;
+                if (!uRoot.GetProperty("ok").GetBoolean() ||
+                    uRoot.GetProperty("hasUpdate").GetBoolean() ||
+                    uRoot.GetProperty("currentVersion").GetString() != "1.2.0" ||
+                    uRoot.GetProperty("message").GetString() != "当前已是最新版本（v1.2.0 · Lite）")
+                    throw new InvalidOperationException($"POST /api/update/check response unexpected: {updateCheckJson}");
+            }
 
             using (var library = JsonDocument.Parse(http.GetStringAsync(server.BaseUrl + "api/status?includeVideos=true").GetAwaiter().GetResult()))
             {

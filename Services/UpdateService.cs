@@ -187,6 +187,8 @@ public sealed class UpdateService : IDisposable
         if (string.IsNullOrWhiteSpace(value)) return null;
         var text = value.Trim();
         if (text.StartsWith('v') || text.StartsWith('V')) text = text[1..];
+        var plus = text.IndexOf('+');
+        if (plus >= 0) text = text[..plus];
         var dash = text.IndexOf('-');
         if (dash >= 0) text = text[..dash];
         var parts = text.Split('.');

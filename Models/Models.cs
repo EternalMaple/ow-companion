@@ -69,6 +69,8 @@ public sealed class OverwatchStatus
 
 public sealed class StatusResponse
 {
+    public string AppVersion { get; set; } = string.Empty;
+    public string AppEdition { get; set; } = "Lite";
     public List<VideoItem>? Videos { get; set; }
     public int? FilteredOutCount { get; set; }
     public OverwatchStatus Status { get; set; } = new();
@@ -91,6 +93,17 @@ public sealed record UpdateInfo(
     long AssetSize,
     string CurrentVersion,
     string Edition);
+
+public sealed class UpdateCheckResult
+{
+    public bool Ok { get; set; }
+    public bool HasUpdate { get; set; }
+    public string CurrentVersion { get; set; } = string.Empty;
+    public string Edition { get; set; } = string.Empty;
+    public string LatestVersion { get; set; } = string.Empty;
+    public string TagName { get; set; } = string.Empty;
+    public string Message { get; set; } = string.Empty;
+}
 
 public sealed class UpdateMetadataRequest
 {

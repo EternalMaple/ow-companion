@@ -18,7 +18,7 @@ public sealed class MainForm : Form
     private readonly DashenStatsClient _dashenClient = new();
     private readonly LocalApiServer _server;
     private readonly CancellationTokenSource _updateCts = new();
-    private bool _updatePromptShown;
+    private bool _updateFlowRunning;
 
     public MainForm()
     {
@@ -40,7 +40,8 @@ public sealed class MainForm : Form
             CopyFilesToClipboardOnUiThread,
             _dashenStore,
             _dashenClient,
-            OpenDashenAuthOnUiThread);
+            OpenDashenAuthOnUiThread,
+            CheckForUpdateManuallyAsync);
 
         Load += OnFormLoad;
         FormClosing += OnFormClosing;
@@ -97,7 +98,7 @@ public sealed class MainForm : Form
             await Task.Delay(TimeSpan.FromSeconds(2), _updateCts.Token);
             var service = new UpdateService();
             update = await service.CheckLatestAsync(_updateCts.Token);
-            if (update == null || !IsHandleCreated || IsDisposed || _updatePromptShown)
+            if (update == null || !IsHandleCreated || IsDisposed)
                 return;
         }
         catch (OperationCanceledException)
@@ -109,9 +110,102 @@ public sealed class MainForm : Form
             return;
         }
 
+        await RunUpdateFlowAsync(update);
+    }
+
+    private async Task<UpdateCheckResult> CheckForUpdateManuallyAsync(CancellationToken ct)
+    {
+        using var service = new UpdateService();
+        var currentVersion = service.GetCurrentVersion();
+        var edition = service.Edition;
+
+        if (Volatile.Read(ref _updateFlowRunning))
+        {
+            return new UpdateCheckResult
+            {
+                Ok = true,
+                HasUpdate = true,
+                CurrentVersion = currentVersion,
+                Edition = edition,
+                Message = "更新窗口已打开或正在下载更新。"
+            };
+        }
+
         try
         {
-            _updatePromptShown = true;
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _updateCts.Token);
+            var update = await service.CheckLatestAsync(linkedCts.Token);
+            if (update == null)
+            {
+                return new UpdateCheckResult
+                {
+                    Ok = true,
+                    HasUpdate = false,
+                    CurrentVersion = currentVersion,
+                    Edition = edition,
+                    LatestVersion = currentVersion,
+                    Message = $"当前已是最新版本（v{currentVersion} · {edition}）"
+                };
+            }
+
+            if (Volatile.Read(ref _updateFlowRunning))
+            {
+                return new UpdateCheckResult
+                {
+                    Ok = true,
+                    HasUpdate = true,
+                    CurrentVersion = update.CurrentVersion,
+                    Edition = update.Edition,
+                    LatestVersion = update.Version,
+                    TagName = update.TagName,
+                    Message = "更新窗口已打开或正在下载更新。"
+                };
+            }
+
+            if (IsHandleCreated && !IsDisposed)
+                BeginInvoke(() => _ = RunUpdateFlowAsync(update));
+
+            return new UpdateCheckResult
+            {
+                Ok = true,
+                HasUpdate = true,
+                CurrentVersion = update.CurrentVersion,
+                Edition = update.Edition,
+                LatestVersion = update.Version,
+                TagName = update.TagName,
+                Message = $"发现新版本 {update.TagName}，已打开更新提示窗口。"
+            };
+        }
+        catch (OperationCanceledException)
+        {
+            return new UpdateCheckResult
+            {
+                Ok = false,
+                CurrentVersion = currentVersion,
+                Edition = edition,
+                Message = "已取消检查更新。"
+            };
+        }
+        catch (Exception ex)
+        {
+            return new UpdateCheckResult
+            {
+                Ok = false,
+                CurrentVersion = currentVersion,
+                Edition = edition,
+                Message = $"检查更新失败：{ex.Message}"
+            };
+        }
+    }
+
+    private async Task RunUpdateFlowAsync(UpdateInfo update)
+    {
+        if (Volatile.Read(ref _updateFlowRunning) || !IsHandleCreated || IsDisposed)
+            return;
+
+        Volatile.Write(ref _updateFlowRunning, true);
+        try
+        {
             using (var prompt = new UpdatePromptForm(update))
             {
                 if (prompt.ShowDialog(this) != DialogResult.OK)
@@ -161,6 +255,10 @@ public sealed class MainForm : Form
         {
             if (!_updateCts.IsCancellationRequested && !IsDisposed)
                 MessageBox.Show(this, $"更新失败：{ex.Message}", "更新失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            Volatile.Write(ref _updateFlowRunning, false);
         }
     }
 
