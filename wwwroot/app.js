@@ -117,6 +117,11 @@ async function loadAll() {
   }
 }
 
+function syncTopbarHeight() {
+  const bar = document.querySelector('.topbar');
+  if (bar) document.documentElement.style.setProperty('--topbar-h', `${bar.offsetHeight}px`);
+}
+
 function renderTopbar() {
   const s = state.status;
   $('dirInfo').textContent = `当前目录：${s.activeVideoPath}`;
@@ -151,6 +156,7 @@ function renderTopbar() {
   if (setVer) {
     setVer.textContent = ver ? (edition ? `v${ver}（${edition} 版）` : `v${ver}`) : '未知版本';
   }
+  syncTopbarHeight();
 }
 
 function populateSelectors() {
@@ -1177,11 +1183,16 @@ async function checkForAppUpdate() {
   if (state.checkingUpdate) return;
   state.checkingUpdate = true;
   const btn = $('btnCheckUpdate');
+  const topBtn = $('btnTopCheckUpdate');
   const pill = $('appVersionPill');
   const hint = $('setUpdateHint');
   if (btn) {
     btn.disabled = true;
     btn.textContent = '检查中...';
+  }
+  if (topBtn) {
+    topBtn.disabled = true;
+    topBtn.textContent = '检查中...';
   }
   if (pill) pill.disabled = true;
   if (hint) hint.textContent = '正在连接 GitHub 检查最新版本...';
@@ -1199,6 +1210,10 @@ async function checkForAppUpdate() {
     if (btn) {
       btn.disabled = false;
       btn.textContent = '检查更新';
+    }
+    if (topBtn) {
+      topBtn.disabled = false;
+      topBtn.textContent = '检查更新';
     }
     if (pill) pill.disabled = false;
   }
@@ -4522,7 +4537,14 @@ document.addEventListener('DOMContentLoaded', () => {
     await refreshCacheInfo();
   };
   $('btnCheckUpdate').onclick = checkForAppUpdate;
+  $('btnTopCheckUpdate').onclick = checkForAppUpdate;
   $('appVersionPill').onclick = checkForAppUpdate;
+  window.addEventListener('resize', syncTopbarHeight);
+  syncTopbarHeight();
+  const topbarEl = document.querySelector('.topbar');
+  if (topbarEl && typeof ResizeObserver === 'function') {
+    new ResizeObserver(syncTopbarHeight).observe(topbarEl);
+  }
 
   document.addEventListener('keydown', (e) => {
     const playerOpen = !$('playerModal').classList.contains('hidden');

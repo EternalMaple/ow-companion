@@ -8,33 +8,47 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">
-      <div class="brand-logo">OW</div>
-      <div>
-        <h1>守望先锋小助手</h1>
+    <div class="topbar-row topbar-primary">
+      <div class="brand">
+        <div class="brand-logo">OW</div>
+        <div class="brand-title-row">
+          <h1>守望先锋小助手</h1>
+          <button type="button" class="pill pill-version" id="appVersionPill" title="点击检查更新">v--</button>
+        </div>
+      </div>
+      <nav class="module-switcher" id="moduleSwitcher" aria-label="主功能切换">
+        <button type="button" class="module-tab active" data-module="potg">🎬 全场最佳管理</button>
+        <button type="button" class="module-tab" data-module="stats">📊 国服战绩查询</button>
+      </nav>
+      <div class="topbar-system-actions">
+        <button type="button" class="btn btn-sm" id="btnRefresh" title="刷新当前数据">刷新</button>
+        <button type="button" class="btn btn-sm" id="btnTopCheckUpdate" title="检查 GitHub 最新版本">检查更新</button>
+        <button type="button" class="btn btn-sm" id="btnOpenSettings">设置</button>
+      </div>
+    </div>
+    <div class="topbar-row topbar-secondary">
+      <div class="topbar-env">
         <div class="sub-row">
           <button class="dir-link" id="dirInfo" title="点击打开当前视频目录">正在读取目录...</button>
           <button class="chip hidden" id="btnRestoreGameDir" title="恢复跟随 Settings_v0.ini">恢复游戏目录</button>
         </div>
+        <div class="topbar-badges">
+          <span class="pill" id="gameStatusPill">检测游戏状态中...</span>
+          <span class="pill" id="ffmpegPill">FFmpeg 检测中...</span>
+        </div>
       </div>
-    </div>
-    <nav class="module-switcher" id="moduleSwitcher" aria-label="主功能切换">
-      <button type="button" class="module-tab active" data-module="potg">🎬 全场最佳管理</button>
-      <button type="button" class="module-tab" data-module="stats">📊 国服战绩查询</button>
-    </nav>
-    <div class="topbar-badges">
-      <span class="pill" id="gameStatusPill">检测游戏状态中...</span>
-      <span class="pill" id="ffmpegPill">FFmpeg 检测中...</span>
-      <button type="button" class="pill pill-version" id="appVersionPill" title="点击检查更新">v--</button>
-    </div>
-    <div class="topbar-actions">
-      <button class="btn" id="btnQuickSwitchDir">切换目录</button>
-      <button class="btn" id="btnOpenIniModal" title="修改《守望先锋》游戏内部保存亮眼表现/回放时的原生画质预设（Settings_v0.ini），非本工具压制参数">游戏录像预设</button>
-      <button class="btn" id="btnOpenMemoModal">账号备忘</button>
-      <button class="btn" id="btnOpenLinksModal">国服工具箱</button>
-      <button class="btn btn-accent" id="btnOpenMigrate">无感迁移</button>
-      <button class="btn" id="btnOpenSettings">设置</button>
-      <button class="btn" id="btnRefresh">刷新</button>
+      <div class="topbar-tools">
+        <div class="topbar-tool-group">
+          <button type="button" class="btn btn-sm btn-accent" id="btnOpenMigrate">无感迁移</button>
+          <button type="button" class="btn btn-sm" id="btnQuickSwitchDir">切换目录</button>
+          <button type="button" class="btn btn-sm" id="btnOpenIniModal" title="修改《守望先锋》游戏内部保存亮眼表现/回放时的原生画质预设（Settings_v0.ini），非本工具压制参数">游戏录像预设</button>
+        </div>
+        <span class="topbar-sep" aria-hidden="true"></span>
+        <div class="topbar-tool-group">
+          <button type="button" class="btn btn-sm" id="btnOpenMemoModal">账号备忘</button>
+          <button type="button" class="btn btn-sm" id="btnOpenLinksModal">国服工具箱</button>
+        </div>
+      </div>
     </div>
   </header>
 
