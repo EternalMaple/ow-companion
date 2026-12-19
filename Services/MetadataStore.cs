@@ -70,8 +70,8 @@ public sealed class MetadataStore
     {
         lock (_lock)
         {
+            SaveJson(_settingsPath, updated);
             _settings = updated;
-            SaveJson(_settingsPath, _settings);
         }
     }
 
@@ -95,11 +95,34 @@ public sealed class MetadataStore
         }
     }
 
+    public int AddVideoTag(IEnumerable<string> videoIds, string tag)
+    {
+        lock (_lock)
+        {
+            // 整批只写一次文件，写入成功后再替换内存中的标注。
+            var updated = new Dictionary<string, VideoMetadata>(_metadata, _metadata.Comparer);
+            var count = 0;
+            foreach (var id in videoIds.Distinct(_metadata.Comparer))
+            {
+                var meta = GetMetadata(id);
+                if (meta.Tags.Contains(tag, StringComparer.OrdinalIgnoreCase)) continue;
+                meta.Tags.Add(tag);
+                updated[id] = meta;
+                count++;
+            }
+            if (count == 0) return 0;
+            SaveJson(_metadataPath, updated);
+            _metadata = updated;
+            return count;
+        }
+    }
+
     public void SaveMetadata(string videoId, VideoMetadata meta)
     {
         lock (_lock)
         {
-            _metadata[videoId] = new VideoMetadata
+            var updated = new Dictionary<string, VideoMetadata>(_metadata, _metadata.Comparer);
+            updated[videoId] = new VideoMetadata
             {
                 Alias = meta.Alias.Trim(),
                 Hero = meta.Hero.Trim(),
@@ -108,7 +131,8 @@ public sealed class MetadataStore
                 Favorite = meta.Favorite,
                 Notes = meta.Notes.Trim()
             };
-            SaveJson(_metadataPath, _metadata);
+            SaveJson(_metadataPath, updated);
+            _metadata = updated;
         }
     }
 
@@ -246,8 +270,15 @@ public sealed class MetadataStore
 
     private static void SaveJson<T>(string path, T value)
     {
-        var tmp = path + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(value, JsonOpts));
-        File.Move(tmp, path, overwrite: true);
+        var tmp = path + "." + Path.GetRandomFileName();
+        try
+        {
+            File.WriteAllText(tmp, JsonSerializer.Serialize(value, JsonOpts));
+            File.Move(tmp, path, overwrite: true);
+        }
+        finally
+        {
+            File.Delete(tmp);
+        }
     }
 }

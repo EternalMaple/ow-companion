@@ -117,6 +117,7 @@ public sealed class DashenStatsClient : IDisposable
     public void ClearAuthCaches()
     {
         _selfCustomerTokenCache.Clear();
+        _matchDetailCache.Clear();
         _playerCache.Clear();
         _friendsCache.Clear();
         _shareReportCache.Clear();
@@ -280,7 +281,7 @@ public sealed class DashenStatsClient : IDisposable
                 var selfFullKey = $"self:{cred.RoleId}|{mode}|{season}|{page}";
                 if (string.IsNullOrWhiteSpace(customerToken))
                 {
-                    if (_playerCache.TryGetValue(selfFullKey, out var selfCachedOverview) && selfCachedOverview.ExpiresUtc > DateTime.UtcNow)
+                    if (!req.Refresh && _playerCache.TryGetValue(selfFullKey, out var selfCachedOverview) && selfCachedOverview.ExpiresUtc > DateTime.UtcNow)
                         return CloneOverview(selfCachedOverview.Value, fromCache: true);
 
                     var selfFull = await TryQuerySelfFullOverviewAsync(
@@ -308,7 +309,7 @@ public sealed class DashenStatsClient : IDisposable
         }
 
         var cacheKey = $"{cred.RoleId}|{customerToken}|{mode}|{season}|{page}";
-        if (_playerCache.TryGetValue(cacheKey, out var cached) && cached.ExpiresUtc > DateTime.UtcNow)
+        if (!req.Refresh && _playerCache.TryGetValue(cacheKey, out var cached) && cached.ExpiresUtc > DateTime.UtcNow)
             return CloneOverview(cached.Value, fromCache: true);
 
         using var cardDoc = page == 1 ? await QueryCardAsync(cred, customerToken, ct) : null;
@@ -348,9 +349,8 @@ public sealed class DashenStatsClient : IDisposable
         var mode = NormalizeGameMode(gameMode);
         var cleanToken = (customerToken ?? string.Empty).Trim();
         var useOwnAccount = string.IsNullOrWhiteSpace(cleanToken);
-        var memKey = useOwnAccount
-            ? $"self_{cred.RoleId}|{matchId}"
-            : $"{cleanToken}|{matchId}";
+        // 磁盘保留原始响应，内存中的解析结果按当前账号和模式隔离。
+        var memKey = $"{cred.RoleId}|{mode}|{cleanToken}|{matchId}";
 
         if (_matchDetailCache.TryGetValue(memKey, out var memCached) && memCached.ExpiresUtc > DateTime.UtcNow)
             return CloneMatchDetail(memCached.Value, fromCache: true);
@@ -397,15 +397,20 @@ public sealed class DashenStatsClient : IDisposable
         var parsed = ParseMatchDetail(matchId, parsedDoc.RootElement, mode, cleanToken);
         HarvestSelfCustomerToken(cred.RoleId, parsed, allowIsSelfFlag: useOwnAccount);
         _matchDetailCache[memKey] = (DateTime.UtcNow.Add(MemoryCacheTtl), parsed);
+        var tmp = cachePath + "." + Path.GetRandomFileName();
         try
         {
-            var tmp = cachePath + ".tmp";
             await File.WriteAllTextAsync(tmp, rawJson, ct);
             File.Move(tmp, cachePath, overwrite: true);
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // Ignore cache write errors
+            // 缓存不可写时仍可显示本次查询结果。
+        }
+        finally
+        {
+            try { File.Delete(tmp); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
         return parsed;
     }

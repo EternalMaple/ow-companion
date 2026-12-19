@@ -17,7 +17,7 @@ public sealed partial class FfmpegService
     private sealed class ActiveJob
     {
         public ExportJobStatus Status { get; } = new();
-        public Process? Process { get; set; }
+        public bool Published { get; set; }
         public CancellationTokenSource Cts { get; } = new();
     }
 
@@ -146,28 +146,52 @@ public sealed partial class FfmpegService
 
     private static async Task<bool> RunThumbFrameAsync(string ffmpegPath, string videoPath, string thumbPath, string seekArgs, string vf, CancellationToken ct)
     {
-        var tmp = thumbPath + ".tmp.jpg";
+        // 同一张缩略图可能被并发请求，每个进程独立写入。
+        var tmp = thumbPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         var psi = new ProcessStartInfo
         {
             FileName = ffmpegPath,
-            Arguments = $"-y {seekArgs} -i \"{videoPath}\" -frames:v 1 -vf \"{vf}\" -q:v 4 \"{tmp}\"",
+            Arguments = $"-nostdin -y {seekArgs} -i \"{videoPath}\" -frames:v 1 -vf \"{vf}\" -q:v 4 -f image2 -c:v mjpeg \"{tmp}\"",
             UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardError = true,
             RedirectStandardOutput = false
         };
 
-        using var proc = Process.Start(psi);
-        if (proc == null) return false;
-        var stderrTask = proc.StandardError.ReadToEndAsync(ct);
-        await Task.WhenAll(proc.WaitForExitAsync(ct), stderrTask);
-        if (proc.ExitCode == 0 && File.Exists(tmp) && new FileInfo(tmp).Length > 0)
+        try
         {
-            File.Move(tmp, thumbPath, overwrite: true);
+            ct.ThrowIfCancellationRequested();
+            using var proc = Process.Start(psi);
+            if (proc == null) return false;
+            using var registration = ct.Register(() => StopProcess(proc));
+            await Task.WhenAll(proc.WaitForExitAsync(), proc.StandardError.ReadToEndAsync());
+            ct.ThrowIfCancellationRequested();
+            if (proc.ExitCode != 0 || !File.Exists(tmp) || new FileInfo(tmp).Length == 0)
+                return false;
+
+            try
+            {
+                File.Move(tmp, thumbPath);
+            }
+            catch (IOException) when (File.Exists(thumbPath))
+            {
+                // 另一个请求已生成该缩略图。
+            }
             return true;
         }
-        if (File.Exists(tmp)) File.Delete(tmp);
-        return false;
+        finally
+        {
+            TryDelete(tmp);
+        }
+    }
+
+    private static string GetExportExtension(string mode, string sourcePath)
+    {
+        if (string.Equals(mode, "gif", StringComparison.OrdinalIgnoreCase)) return ".gif";
+        if (string.Equals(mode, "copy", StringComparison.OrdinalIgnoreCase) &&
+            Path.GetExtension(sourcePath).Equals(".webm", StringComparison.OrdinalIgnoreCase))
+            return ".webm";
+        return ".mp4";
     }
 
     private static bool HasTrim(ExportRequest req) =>
@@ -182,7 +206,7 @@ public sealed partial class FfmpegService
             var psi = new ProcessStartInfo
             {
                 FileName = ffmpegPath,
-                Arguments = $"-hide_banner -i \"{videoPath}\"",
+                Arguments = $"-nostdin -hide_banner -i \"{videoPath}\"",
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardError = true,
@@ -191,8 +215,9 @@ public sealed partial class FfmpegService
             };
             using var proc = Process.Start(psi);
             if (proc == null) return 0;
-            var stderrTask = proc.StandardError.ReadToEndAsync(ct);
-            await Task.WhenAll(proc.WaitForExitAsync(ct), stderrTask);
+            using var registration = ct.Register(() => StopProcess(proc));
+            var stderrTask = proc.StandardError.ReadToEndAsync();
+            await Task.WhenAll(proc.WaitForExitAsync(), stderrTask);
             var m = DurationRegex().Match(stderrTask.Result);
             return m.Success ? ParseTimeSpanSeconds(m) : 0;
         }
@@ -200,6 +225,13 @@ public sealed partial class FfmpegService
         {
             return 0;
         }
+    }
+
+    public string ClipboardTempDir { get; }
+
+    public FfmpegService(string? clipboardTempDir = null)
+    {
+        ClipboardTempDir = clipboardTempDir ?? GetClipboardTempDir();
     }
 
     public static string GetClipboardTempDir() =>
@@ -252,7 +284,7 @@ public sealed partial class FfmpegService
         string outDir;
         if (req.OutputToClipboard)
         {
-            outDir = GetClipboardTempDir();
+            outDir = ClipboardTempDir;
             job.Status.IsTempClipboardFile = true;
         }
         else
@@ -263,7 +295,7 @@ public sealed partial class FfmpegService
         }
         Directory.CreateDirectory(outDir);
 
-        var targetExt = string.Equals(req.Mode, "gif", StringComparison.OrdinalIgnoreCase) ? ".gif" : ".mp4";
+        var targetExt = GetExportExtension(req.Mode, sourceVideoPath);
         var outputPath = req.OutputToClipboard
             ? ResolveTempOutputPath(outDir, req.OutputName, req.Overwrite, targetExt)
             : ResolveOutputPath(outDir, req.OutputName, req.Overwrite, targetExt);
@@ -272,36 +304,46 @@ public sealed partial class FfmpegService
         var needsFfmpeg = !string.Equals(req.Mode, "copy", StringComparison.OrdinalIgnoreCase) || HasTrim(req);
         if (needsFfmpeg && !ffmpeg.Available)
         {
+            job.Cts.Dispose();
             job.Status.State = "failed";
             job.Status.Message = "未检测到 ffmpeg.exe，无法进行视频压制、裁剪或 GIF 导出。请取消裁剪并选择“仅改名无损复制”，或在设置中配置 ffmpeg.exe。";
+            job.Cts.Dispose();
             _jobs[jobId] = job;
             return CloneStatus(job.Status);
         }
 
         _jobs[jobId] = job;
+        var initialStatus = CloneStatus(job.Status);
         _ = Task.Run(() => ExecuteExportAsync(job, sourceVideoPath, outputPath, req, ffmpeg, onCompletedCopyToClipboard));
-        return CloneStatus(job.Status);
+        return initialStatus;
     }
 
-    public ExportJobStatus? GetJobStatus(string jobId) =>
-        _jobs.TryGetValue(jobId, out var job) ? CloneStatus(job.Status) : null;
+    public ExportJobStatus? GetJobStatus(string jobId)
+    {
+        if (!_jobs.TryGetValue(jobId, out var job)) return null;
+        lock (job) return CloneStatus(job.Status);
+    }
 
     public bool CancelJob(string jobId)
     {
         if (!_jobs.TryGetValue(jobId, out var job)) return false;
-        job.Cts.Cancel();
+        lock (job)
+        {
+            // 文件发布后，等待剪贴板结果，避免取消已经完成的导出。
+            if (job.Published || job.Status.State != "running") return false;
+            job.Cts.Cancel();
+            return true;
+        }
+    }
+
+    private static void StopProcess(Process process)
+    {
         try
         {
-            if (job.Process is { HasExited: false })
-                job.Process.Kill(entireProcessTree: true);
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
         }
-        catch
-        {
-            // Ignore process kill race
-        }
-        job.Status.State = "cancelled";
-        job.Status.Message = "已取消导出。";
-        return true;
+        catch (InvalidOperationException) { }
+        catch (System.ComponentModel.Win32Exception) { }
     }
 
     public void CancelAll()
@@ -320,7 +362,7 @@ public sealed partial class FfmpegService
         var psi = new ProcessStartInfo
         {
             FileName = ffmpegPath,
-            Arguments = $"-hide_banner -an -sn -dn -i \"{videoPath}\" -vf \"scale=320:-1:flags=fast_bilinear,blackdetect=d=0.04:pix_th=0.15,scdet=t=12\" -f null NUL",
+            Arguments = $"-nostdin -hide_banner -an -sn -dn -i \"{videoPath}\" -vf \"scale=320:-1:flags=fast_bilinear,blackdetect=d=0.04:pix_th=0.15,scdet=t=12\" -f null NUL",
             UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardError = true,
@@ -329,8 +371,10 @@ public sealed partial class FfmpegService
         };
 
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException("无法启动 ffmpeg 进程。");
-        var stderrTask = proc.StandardError.ReadToEndAsync(ct);
-        await Task.WhenAll(proc.WaitForExitAsync(ct), stderrTask);
+        using var registration = ct.Register(() => StopProcess(proc));
+        var stderrTask = proc.StandardError.ReadToEndAsync();
+        await Task.WhenAll(proc.WaitForExitAsync(), stderrTask);
+        ct.ThrowIfCancellationRequested();
         var stderr = stderrTask.Result;
 
         var dm = DurationRegex().Match(stderr);
@@ -407,159 +451,191 @@ public sealed partial class FfmpegService
     private static async Task ExecuteExportAsync(
         ActiveJob job,
         string src,
-        string dst,
+        string outputPath,
         ExportRequest req,
         FfmpegResolution ffmpeg,
         Action<string>? onCompletedCopyToClipboard)
     {
+        // 在目标目录内生成独立临时文件，校验后再发布，避免中断时损伤现有文件。
+        var directory = Path.GetDirectoryName(outputPath)!;
+        var tempPath = Path.Combine(directory, $".ow-{Guid.NewGuid():N}.tmp");
         try
         {
-            if (string.Equals(req.Mode, "copy", StringComparison.OrdinalIgnoreCase) && !HasTrim(req))
+            job.Cts.Token.ThrowIfCancellationRequested();
+            var copyOnly = string.Equals(req.Mode, "copy", StringComparison.OrdinalIgnoreCase) && !HasTrim(req);
+            if (copyOnly)
             {
-                job.Status.Message = "正在快速复制重命名...";
-                await using (var inStream = File.OpenRead(src))
-                await using (var outStream = File.Create(dst))
-                {
-                    await inStream.CopyToAsync(outStream, job.Cts.Token);
-                }
-                FinalizeCompletedExport(job, dst, req, onCompletedCopyToClipboard, "导出完成！");
-                return;
-            }
-
-            var effectiveStart = req.TrimStartSec is > 0.05 ? req.TrimStartSec : null;
-            var effectiveEnd = req.TrimEndSec is > 0.05 ? req.TrimEndSec : null;
-            double probedDuration = 0;
-
-            var isTargetSizeMode = string.Equals(req.Mode, "target_size", StringComparison.OrdinalIgnoreCase);
-            if ((req.TrimOutroSec is > 0.05 && !effectiveEnd.HasValue) || isTargetSizeMode || req.TargetSizeMb is > 0.5)
-            {
-                probedDuration = await ProbeDurationSecondsAsync(ffmpeg.Path, src, job.Cts.Token);
-                if (probedDuration > 0 && req.TrimOutroSec is > 0.05 && !effectiveEnd.HasValue)
-                {
-                    var startVal = effectiveStart ?? 0;
-                    if (probedDuration > startVal + req.TrimOutroSec.Value + 0.5)
-                    {
-                        effectiveEnd = probedDuration - req.TrimOutroSec.Value;
-                    }
-                    else if (probedDuration <= startVal + 1.0)
-                    {
-                        effectiveStart = null;
-                        effectiveEnd = null;
-                    }
-                }
-            }
-
-            double? effectiveDurationSec = null;
-            if (probedDuration > 0 || effectiveEnd.HasValue)
-            {
-                var startVal = effectiveStart ?? 0;
-                var endVal = effectiveEnd ?? (probedDuration > 0 ? probedDuration : startVal + 15.0);
-                effectiveDurationSec = Math.Max(0.5, endVal - startVal);
-            }
-
-            var args = BuildFfmpegArgs(src, dst, req, effectiveStart, effectiveEnd, effectiveDurationSec);
-            var psi = new ProcessStartInfo
-            {
-                FileName = ffmpeg.Path,
-                Arguments = args,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardError = true,
-                RedirectStandardOutput = false,
-                StandardErrorEncoding = Encoding.UTF8
-            };
-
-            using var proc = Process.Start(psi) ?? throw new InvalidOperationException("无法启动 ffmpeg 进程。");
-            job.Process = proc;
-            var isGif = string.Equals(req.Mode, "gif", StringComparison.OrdinalIgnoreCase);
-            var isGifPalette = isGif && !string.Equals(req.GifQuality, "fast", StringComparison.OrdinalIgnoreCase);
-            job.Status.Message = isGifPalette
-                ? "正在快速采样调色板并生成 GIF..."
-                : (isGif ? "正在极速生成 GIF 动图..." : (string.Equals(req.Mode, "copy", StringComparison.OrdinalIgnoreCase) ? "正在无损裁剪导出..." : "正在压制转码中..."));
-
-            double totalSeconds = 0;
-            if (probedDuration > 0)
-            {
-                var startS = effectiveStart ?? 0;
-                var endS = effectiveEnd.HasValue ? Math.Min(effectiveEnd.Value, probedDuration) : probedDuration;
-                totalSeconds = Math.Max(0.2, endS - startS);
-                if (isGifPalette && job.Status.ProgressPercent < 12)
-                    job.Status.ProgressPercent = 12;
-            }
-            var lastErrors = new Queue<string>(10);
-
-            while (!proc.StandardError.EndOfStream)
-            {
-                if (job.Cts.IsCancellationRequested) break;
-                var line = await proc.StandardError.ReadLineAsync(job.Cts.Token);
-                if (line == null) break;
-
-                if (lastErrors.Count >= 10) lastErrors.Dequeue();
-                lastErrors.Enqueue(line);
-
-                if (totalSeconds <= 0)
-                {
-                    var dm = DurationRegex().Match(line);
-                    if (dm.Success)
-                    {
-                        var fullDur = ParseTimeSpanSeconds(dm);
-                        var startS = effectiveStart ?? 0;
-                        var endS = effectiveEnd.HasValue ? Math.Min(effectiveEnd.Value, fullDur) : fullDur;
-                        totalSeconds = Math.Max(0.2, endS - startS);
-                        if (isGifPalette && job.Status.ProgressPercent < 12)
-                            job.Status.ProgressPercent = 12;
-                    }
-                }
-
-                var tm = TimeRegex().Match(line);
-                if (tm.Success && totalSeconds > 0)
-                {
-                    var cur = ParseTimeSpanSeconds(tm);
-                    var ratio = Math.Clamp(cur / totalSeconds, 0, 1);
-                    var pct = isGifPalette ? (15.0 + ratio * 84.5) : Math.Clamp(ratio * 100.0, 0, 99.5);
-                    job.Status.ProgressPercent = Math.Round(pct, 1);
-                }
-            }
-
-            await proc.WaitForExitAsync(job.Cts.Token);
-            if (job.Cts.IsCancellationRequested)
-            {
-                TryDelete(dst);
-                job.Status.State = "cancelled";
-                job.Status.Message = "已取消导出。";
-                return;
-            }
-
-            if (proc.ExitCode == 0 && File.Exists(dst))
-            {
-                FinalizeCompletedExport(job, dst, req, onCompletedCopyToClipboard, "压制导出完成！");
+                lock (job) job.Status.Message = "正在快速复制重命名...";
+                await using var input = File.OpenRead(src);
+                await using var output = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                await input.CopyToAsync(output, job.Cts.Token);
             }
             else
             {
-                TryDelete(dst);
-                job.Status.State = "failed";
-                job.Status.Message = $"压制失败 (ExitCode {proc.ExitCode})：" + string.Join(" | ", lastErrors.TakeLast(3));
+                await TranscodeAsync(job, src, tempPath, req, ffmpeg);
             }
-        }
-        catch (OperationCanceledException)
-        {
-            TryDelete(dst);
-            job.Status.State = "cancelled";
-            job.Status.Message = "已取消导出。";
+
+            var bytes = new FileInfo(tempPath).Length;
+            ValidateExportSize(req, bytes);
+            lock (job)
+            {
+                job.Cts.Token.ThrowIfCancellationRequested();
+                if (req.Overwrite && string.Equals(Path.GetFullPath(src), Path.GetFullPath(outputPath), StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("导出路径与源文件相同，请更改文件名。");
+
+                // 覆盖时锁住源文件，防止短路径或目录别名指回源视频。
+                using var sourceGuard = req.Overwrite ? File.OpenRead(src) : null;
+                job.Status.OutputPath = PublishExport(tempPath, outputPath, req.Overwrite);
+                job.Published = true;
+                job.Status.OutputSizeBytes = bytes;
+            }
+
+            // UI 线程可能同时关闭窗口或取消任务，调用剪贴板时不持有锁。
+            var message = copyOnly ? "导出完成！" : "压制导出完成！";
+            var copied = false;
+            if (req.OutputToClipboard && onCompletedCopyToClipboard != null)
+            {
+                try
+                {
+                    onCompletedCopyToClipboard(job.Status.OutputPath);
+                    copied = true;
+                    message += " 已自动复制到剪贴板（关闭软件后自动清理临时文件）";
+                }
+                catch (Exception ex)
+                {
+                    message += $" 自动复制到剪贴板失败（{ex.Message}），请手动点击复制按钮。";
+                }
+            }
+
+            lock (job)
+            {
+                job.Status.CopiedToClipboard = copied;
+                job.Status.ProgressPercent = 100;
+                job.Status.Message = message;
+                job.Status.State = "completed";
+            }
         }
         catch (Exception ex)
         {
-            TryDelete(dst);
-            job.Status.State = "failed";
-            job.Status.Message = $"导出异常：{ex.Message}";
+            TryDelete(tempPath);
+            lock (job)
+            {
+                var cancelled = job.Cts.IsCancellationRequested;
+                job.Status.State = cancelled ? "cancelled" : "failed";
+                job.Status.Message = cancelled ? "已取消导出。" : $"导出异常：{ex.Message}";
+            }
         }
+        finally
+        {
+            job.Cts.Dispose();
+        }
+    }
+
+    private static async Task TranscodeAsync(ActiveJob job, string src, string dst, ExportRequest req, FfmpegResolution ffmpeg)
+    {
+        var effectiveStart = req.TrimStartSec is > 0.05 ? req.TrimStartSec : null;
+        var effectiveEnd = req.TrimEndSec is > 0.05 ? req.TrimEndSec : null;
+        double probedDuration = 0;
+
+        var isTargetSizeMode = string.Equals(req.Mode, "target_size", StringComparison.OrdinalIgnoreCase);
+        if ((req.TrimOutroSec is > 0.05 && !effectiveEnd.HasValue) || isTargetSizeMode || req.TargetSizeMb is > 0.5)
+        {
+            probedDuration = await ProbeDurationSecondsAsync(ffmpeg.Path, src, job.Cts.Token);
+            if (probedDuration > 0 && req.TrimOutroSec is > 0.05 && !effectiveEnd.HasValue)
+            {
+                var startVal = effectiveStart ?? 0;
+                if (probedDuration > startVal + req.TrimOutroSec.Value + 0.5)
+                {
+                    effectiveEnd = probedDuration - req.TrimOutroSec.Value;
+                }
+                else if (probedDuration <= startVal + 1.0)
+                {
+                    effectiveStart = null;
+                    effectiveEnd = null;
+                }
+            }
+        }
+
+        double? effectiveDurationSec = null;
+        if (probedDuration > 0 || effectiveEnd.HasValue)
+        {
+            var startVal = effectiveStart ?? 0;
+            var endVal = effectiveEnd ?? (probedDuration > 0 ? probedDuration : startVal + 15.0);
+            effectiveDurationSec = Math.Max(0.5, endVal - startVal);
+        }
+
+        job.Cts.Token.ThrowIfCancellationRequested();
+        var args = BuildFfmpegArgs(src, dst, req, effectiveStart, effectiveEnd, effectiveDurationSec);
+        var psi = new ProcessStartInfo
+        {
+            FileName = ffmpeg.Path,
+            Arguments = args,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardError = true,
+            RedirectStandardOutput = false,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+
+        using var proc = Process.Start(psi) ?? throw new InvalidOperationException("无法启动 ffmpeg 进程。");
+        using var registration = job.Cts.Token.Register(() => StopProcess(proc));
+        var isGif = string.Equals(req.Mode, "gif", StringComparison.OrdinalIgnoreCase);
+        var isGifPalette = isGif && !string.Equals(req.GifQuality, "fast", StringComparison.OrdinalIgnoreCase);
+        lock (job) job.Status.Message = isGifPalette
+            ? "正在快速采样调色板并生成 GIF..."
+            : (isGif ? "正在极速生成 GIF 动图..." : (string.Equals(req.Mode, "copy", StringComparison.OrdinalIgnoreCase) ? "正在无损裁剪导出..." : "正在压制转码中..."));
+
+        double totalSeconds = 0;
+        if (probedDuration > 0)
+        {
+            var startS = effectiveStart ?? 0;
+            var endS = effectiveEnd.HasValue ? Math.Min(effectiveEnd.Value, probedDuration) : probedDuration;
+            totalSeconds = Math.Max(0.2, endS - startS);
+            if (isGifPalette)
+                lock (job) job.Status.ProgressPercent = 12;
+        }
+        var lastErrors = new Queue<string>(10);
+
+        while (await proc.StandardError.ReadLineAsync() is { } line)
+        {
+            if (lastErrors.Count >= 10) lastErrors.Dequeue();
+            lastErrors.Enqueue(line);
+
+            if (totalSeconds <= 0)
+            {
+                var dm = DurationRegex().Match(line);
+                if (dm.Success)
+                {
+                    var fullDur = ParseTimeSpanSeconds(dm);
+                    var startS = effectiveStart ?? 0;
+                    var endS = effectiveEnd.HasValue ? Math.Min(effectiveEnd.Value, fullDur) : fullDur;
+                    totalSeconds = Math.Max(0.2, endS - startS);
+                    if (isGifPalette)
+                        lock (job) job.Status.ProgressPercent = 12;
+                }
+            }
+
+            var tm = TimeRegex().Match(line);
+            if (tm.Success && totalSeconds > 0)
+            {
+                var cur = ParseTimeSpanSeconds(tm);
+                var ratio = Math.Clamp(cur / totalSeconds, 0, 1);
+                var pct = isGifPalette ? (15.0 + ratio * 84.5) : Math.Clamp(ratio * 100.0, 0, 99.5);
+                lock (job) job.Status.ProgressPercent = Math.Round(pct, 1);
+            }
+        }
+
+        await proc.WaitForExitAsync();
+        job.Cts.Token.ThrowIfCancellationRequested();
+        if (proc.ExitCode != 0)
+            throw new IOException($"压制失败 (ExitCode {proc.ExitCode})：" + string.Join(" | ", lastErrors.TakeLast(3)));
     }
 
     public static (int VideoKbps, int AudioKbps) ComputeTargetBitrate(double targetMb, double durationSec)
     {
         var safeDur = Math.Max(1.0, durationSec);
         var audioKbps = targetMb <= 12.0 ? 96 : 128;
-        // Reserve 8% headroom for MP4 muxing overhead and ABR overshoot so file stays strictly under target.
+        // 为容器开销和码率波动预留 8%，成品发布前再校验实际字节数。
         var totalKbps = (int)Math.Floor(targetMb * 8192.0 * 0.92 / safeDur);
         var videoKbps = Math.Max(250, totalKbps - audioKbps);
         return (videoKbps, audioKbps);
@@ -591,16 +667,18 @@ public sealed partial class FfmpegService
         var isGif = string.Equals(req.Mode, "gif", StringComparison.OrdinalIgnoreCase);
         var inputSkip = isGif ? "-an -sn -dn " : string.Empty;
 
+        var format = GetExportExtension(req.Mode, src)[1..];
         var encodeArgs = req.Mode.ToLowerInvariant() switch
         {
-            "copy" => "-c copy -movflags +faststart",
+            "copy" => format == "webm" ? "-c copy" : "-c copy -movflags +faststart",
             "wechat" => BuildEncodedVideoArgs(req, "-preset fast -crf 26", "128k", "-r 30 ", "scale='min(1280,iw)':-2"),
             "bilibili" => BuildEncodedVideoArgs(req, "-preset medium -crf 20", "192k", "-r 60 ", "scale='min(1920,iw)':-2"),
             "gif" => BuildGifArgs(req),
             "target_size" => BuildTargetSizeArgs(req, effectiveDurationSec ?? 15.0),
             _ => BuildCustomArgs(req)
         };
-        return $"-y {trimBefore}{inputSkip}-i \"{src}\" {trimDuration}{encodeArgs} \"{dst}\"";
+        // 后台进程无需控制台交互，避免等待宿主的标准输入。
+        return $"-nostdin -n {trimBefore}{inputSkip}-i \"{src}\" {trimDuration}{encodeArgs} -f {format} \"{dst}\"";
     }
 
     public static bool HasVisualTransform(ExportRequest req) =>
@@ -688,7 +766,7 @@ public sealed partial class FfmpegService
     private static string BuildGifArgs(ExportRequest req) =>
         (req.GifQuality ?? "balanced").ToLowerInvariant() switch
         {
-            "fast" => "-vf \"fps=10,scale='min(360,iw)':-1:flags=fast_bilinear\" -f gif",
+            "fast" => "-vf \"fps=10,scale='min(360,iw)':-1:flags=fast_bilinear\"",
             "hd" => "-filter_complex \"fps=10,scale='min(480,iw)':-1:flags=bilinear,split[s0][s1];[s0]fps=2,palettegen=max_colors=96:stats_mode=diff[p];[s1][p]paletteuse=dither=none:diff_mode=rectangle\"",
             _ => "-filter_complex \"fps=10,scale='min(360,iw)':-1:flags=fast_bilinear,split[s0][s1];[s0]fps=2,palettegen=max_colors=64:stats_mode=diff[p];[s1][p]paletteuse=dither=none:diff_mode=rectangle\""
         };
@@ -705,7 +783,7 @@ public sealed partial class FfmpegService
 
     private static string BuildTargetSizeArgs(ExportRequest req, double durationSec)
     {
-        var targetMb = Math.Clamp(req.TargetSizeMb ?? 9.5, 1.0, 500.0);
+        var targetMb = GetTargetSizeMb(req);
         var (vKbps, aKbps) = ComputeTargetBitrate(targetMb, durationSec);
         var maxRate = (int)Math.Round(vKbps * 1.15);
         var bufSize = (int)Math.Round(vKbps * 1.5);
@@ -767,31 +845,37 @@ public sealed partial class FfmpegService
         try { if (File.Exists(path)) File.Delete(path); } catch { }
     }
 
-    private static void FinalizeCompletedExport(
-        ActiveJob job,
-        string dst,
-        ExportRequest req,
-        Action<string>? onCompletedCopyToClipboard,
-        string baseMessage)
+    private static string PublishExport(string tempPath, string outputPath, bool overwrite)
     {
-        job.Status.ProgressPercent = 100;
-        job.Status.OutputSizeBytes = new FileInfo(dst).Length;
-        job.Status.State = "completed";
-        job.Status.Message = baseMessage;
-
-        if (req.OutputToClipboard && File.Exists(dst) && onCompletedCopyToClipboard != null)
+        var candidate = outputPath;
+        var index = 1;
+        while (true)
         {
             try
             {
-                onCompletedCopyToClipboard(dst);
-                job.Status.CopiedToClipboard = true;
-                job.Status.Message = $"{baseMessage} 已自动复制到剪贴板（关闭软件后自动清理临时文件）";
+                File.Move(tempPath, candidate, overwrite);
+                return candidate;
             }
-            catch (Exception ex)
+            catch (IOException) when (!overwrite && File.Exists(candidate))
             {
-                job.Status.Message = $"{baseMessage} 自动复制到剪贴板失败（{ex.Message}），请手动点击复制按钮。";
+                // 其他任务可能在转码期间生成了同名文件，保留双方结果。
+                var stem = Path.GetFileNameWithoutExtension(outputPath);
+                var ext = Path.GetExtension(outputPath);
+                candidate = Path.Combine(Path.GetDirectoryName(outputPath)!, $"{stem}({index++}){ext}");
             }
         }
+    }
+
+    private static double GetTargetSizeMb(ExportRequest req) => Math.Clamp(req.TargetSizeMb ?? 9.5, 1.0, 500.0);
+
+    internal static void ValidateExportSize(ExportRequest req, long bytes)
+    {
+        if (bytes <= 0) throw new InvalidDataException("导出文件为空。");
+        if (!string.Equals(req.Mode, "target_size", StringComparison.OrdinalIgnoreCase)) return;
+
+        var limit = GetTargetSizeMb(req);
+        if (bytes > limit * 1024 * 1024)
+            throw new InvalidDataException($"成品超过 {limit} MB 上限，请缩短片段或调高目标体积。");
     }
 
     private static string ResolveTempOutputPath(string outDir, string rawName, bool overwrite, string extension)

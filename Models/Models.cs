@@ -47,6 +47,7 @@ public sealed class VideoItem
     public string MetadataSource { get; set; } = string.Empty;
     public VideoMetadata Metadata { get; set; } = new();
     public bool HasThumb { get; set; }
+    public string MediaVersion { get; set; } = string.Empty;
 }
 
 public sealed class OverwatchStatus
@@ -68,6 +69,8 @@ public sealed class OverwatchStatus
 
 public sealed class StatusResponse
 {
+    public List<VideoItem>? Videos { get; set; }
+    public int? FilteredOutCount { get; set; }
     public OverwatchStatus Status { get; set; } = new();
     public AppSettings Settings { get; set; } = new();
     public IReadOnlyList<string> Heroes { get; set; } = Array.Empty<string>();
@@ -108,6 +111,7 @@ public sealed class ExportRequest
     public string VideoId { get; set; } = string.Empty;
     public string Mode { get; set; } = "target_size"; // copy | wechat | bilibili | gif | target_size | custom
     public bool OutputToClipboard { get; set; } = true;
+    public bool DeferClipboard { get; set; }
     public string OutputDir { get; set; } = string.Empty;
     public string OutputName { get; set; } = string.Empty;
     public bool Overwrite { get; set; }
@@ -136,6 +140,11 @@ public sealed class ExportJobStatus
     public long OutputSizeBytes { get; set; }
     public bool CopiedToClipboard { get; set; }
     public bool IsTempClipboardFile { get; set; }
+}
+
+public sealed class ClipboardExportRequest
+{
+    public List<string> JobIds { get; set; } = new();
 }
 
 public sealed class BatchDeleteRequest
@@ -309,6 +318,7 @@ public sealed class DashenPlayerRequest
     public string Season { get; set; } = string.Empty;
     public int Page { get; set; } = 1;
     public bool Self { get; set; }
+    public bool Refresh { get; set; }
 }
 
 public sealed class DashenRoleRankDto

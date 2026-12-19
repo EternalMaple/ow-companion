@@ -188,9 +188,9 @@
           </div>
 
           <div class="stats-q-actions">
-            <label class="fav-toggle stats-auto-refresh-label" title="每 15 秒自动刷新当前战绩；切换离开战绩页、隐藏窗口或触发 403/429 频控时自动暂停">
+            <label class="fav-toggle stats-auto-refresh-label" title="每 15 秒检查一次，优先使用 5 分钟内的缓存。离开战绩页、隐藏窗口或触发频控时暂停。">
               <input type="checkbox" id="statsAutoRefreshChk" />
-              <span>每 15s 自动刷新战绩</span>
+              <span>每 15 秒检查战绩</span>
             </label>
             <button type="button" class="btn btn-sm" id="btnStatsClearCache" title="清空本地战绩内存与磁盘缓存">清空战绩缓存</button>
             <span id="statsFooterStatus" class="hint-text"></span>
@@ -261,7 +261,7 @@
             <div id="statsRecentSummaryStrip" class="stats-recent-strip"></div>
           </div>
           <div class="stats-profile-actions">
-            <button type="button" class="btn btn-sm btn-accent" id="btnStatsRefreshNow">立即刷新</button>
+            <button type="button" class="btn btn-sm btn-accent" id="btnStatsRefreshNow" title="跳过当前玩家的首页缓存，重新查询战绩">立即刷新</button>
           </div>
         </div>
 
@@ -699,7 +699,7 @@
           </div>
         </div>
         <div class="form-row inline-check">
-          <label><input type="checkbox" id="migDeleteSource" checked /> 复制并校验文件大小一致后，删除 C 盘原视频文件</label>
+          <label><input type="checkbox" id="migDeleteSource" checked /> 全部视频校验通过并更新游戏配置后，删除源目录中对应的原视频</label>
         </div>
         <div class="hint-text">操作前会自动备份 <code>Settings_v0.ini</code>，并更新 <code>[MovieExport.1] VideoPath</code>，确保游戏内仍可正常读取。</div>
         <div id="migResultBox" class="result-box hidden"></div>

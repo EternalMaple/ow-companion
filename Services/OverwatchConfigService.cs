@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -8,6 +9,8 @@ namespace OwPotgManager.Services;
 
 public sealed partial class OverwatchConfigService
 {
+    private readonly object _migrationGate = new();
+    private readonly object _iniGate = new();
     private readonly string _documentsPath;
     private readonly string _settingsIniPath;
     private readonly string _defaultVideoPath;
@@ -130,7 +133,7 @@ public sealed partial class OverwatchConfigService
         }
     }
 
-    public OverwatchStatus GetStatus(AppSettings settings, FfmpegResolution ffmpeg)
+    public OverwatchStatus GetStatus(AppSettings settings, FfmpegResolution ffmpeg, bool scanVideos = true)
     {
         var iniPathValue = ReadIniVideoPath();
         var activePath = !string.IsNullOrWhiteSpace(settings.CustomVideoDir)
@@ -140,7 +143,7 @@ public sealed partial class OverwatchConfigService
         var exists = Directory.Exists(activePath);
         var count = 0;
         long totalBytes = 0;
-        if (exists)
+        if (exists && scanVideos)
         {
             try
             {
@@ -175,28 +178,48 @@ public sealed partial class OverwatchConfigService
         };
     }
 
+    private List<string> BackupAndReadIni(out string backupPath)
+    {
+        backupPath = string.Empty;
+        if (!File.Exists(_settingsIniPath)) return new List<string>();
+
+        backupPath = $"{_settingsIniPath}.bak.{DateTime.Now:yyyyMMdd_HHmmss}_{Path.GetRandomFileName()}";
+        File.Copy(_settingsIniPath, backupPath);
+        return File.ReadAllLines(backupPath, Encoding.UTF8).ToList();
+    }
+
+    private void SaveIniLines(IEnumerable<string> lines)
+    {
+        var tmp = _settingsIniPath + "." + Path.GetRandomFileName();
+        try
+        {
+            File.WriteAllLines(tmp, lines, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            File.Move(tmp, _settingsIniPath, overwrite: true);
+        }
+        finally
+        {
+            File.Delete(tmp);
+        }
+    }
+
     public string UpdateVideoPath(string newVideoPath)
     {
-        var normalized = Path.GetFullPath(newVideoPath).TrimEnd('\\');
+        lock (_iniGate)
+            return WriteVideoPath(newVideoPath);
+    }
+
+    private string WriteVideoPath(string newVideoPath)
+    {
+        var normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(newVideoPath));
         Directory.CreateDirectory(normalized);
 
         var iniDir = Path.GetDirectoryName(_settingsIniPath)!;
         Directory.CreateDirectory(iniDir);
 
-        var backupPath = string.Empty;
-        if (File.Exists(_settingsIniPath))
-        {
-            backupPath = $"{_settingsIniPath}.bak.{DateTime.Now:yyyyMMdd_HHmmss}";
-            File.Copy(_settingsIniPath, backupPath, overwrite: true);
-        }
-
-        var lines = File.Exists(_settingsIniPath)
-            ? File.ReadAllLines(_settingsIniPath, Encoding.UTF8).ToList()
-            : new List<string>();
+        var lines = BackupAndReadIni(out var backupPath);
 
         var newLine = $"VideoPath = \"{normalized}\"";
         var sectionIndex = -1;
-        var nextSectionIndex = lines.Count;
         var videoPathLineIndex = -1;
 
         for (var i = 0; i < lines.Count; i++)
@@ -204,11 +227,7 @@ public sealed partial class OverwatchConfigService
             var trimmed = lines[i].Trim();
             if (trimmed.StartsWith('[') && trimmed.EndsWith(']'))
             {
-                if (sectionIndex >= 0)
-                {
-                    nextSectionIndex = i;
-                    break;
-                }
+                if (sectionIndex >= 0) break;
                 if (string.Equals(trimmed, "[MovieExport.1]", StringComparison.OrdinalIgnoreCase))
                 {
                     sectionIndex = i;
@@ -237,9 +256,7 @@ public sealed partial class OverwatchConfigService
             lines.Add(newLine);
         }
 
-        var tmp = _settingsIniPath + ".tmp";
-        File.WriteAllLines(tmp, lines, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-        File.Move(tmp, _settingsIniPath, overwrite: true);
+        SaveIniLines(lines);
         return backupPath;
     }
 
@@ -284,6 +301,12 @@ public sealed partial class OverwatchConfigService
 
     public SaveMovieExportResult SaveMovieExportConfig(MovieExportConfig req, bool forceWhileRunning = false)
     {
+        lock (_iniGate)
+            return WriteMovieExportConfig(req, forceWhileRunning);
+    }
+
+    private SaveMovieExportResult WriteMovieExportConfig(MovieExportConfig req, bool forceWhileRunning)
+    {
         if (IsOverwatchRunning() && !forceWhileRunning)
         {
             return new SaveMovieExportResult
@@ -297,16 +320,7 @@ public sealed partial class OverwatchConfigService
         var iniDir = Path.GetDirectoryName(_settingsIniPath)!;
         Directory.CreateDirectory(iniDir);
 
-        var backupPath = string.Empty;
-        if (File.Exists(_settingsIniPath))
-        {
-            backupPath = $"{_settingsIniPath}.bak.{DateTime.Now:yyyyMMdd_HHmmss}";
-            File.Copy(_settingsIniPath, backupPath, overwrite: true);
-        }
-
-        var lines = File.Exists(_settingsIniPath)
-            ? File.ReadAllLines(_settingsIniPath, Encoding.UTF8).ToList()
-            : new List<string>();
+        var lines = BackupAndReadIni(out var backupPath);
 
         var updates = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (!string.IsNullOrWhiteSpace(req.Height)) updates["Height"] = req.Height.Trim();
@@ -368,9 +382,7 @@ public sealed partial class OverwatchConfigService
             }
         }
 
-        var tmp = _settingsIniPath + ".tmp";
-        File.WriteAllLines(tmp, lines, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-        File.Move(tmp, _settingsIniPath, overwrite: true);
+        SaveIniLines(lines);
 
         return new SaveMovieExportResult
         {
@@ -383,79 +395,131 @@ public sealed partial class OverwatchConfigService
 
     public MigrateResult MigrateVideos(AppSettings settings, MigrateRequest req)
     {
-        if (string.IsNullOrWhiteSpace(req.TargetDir))
-            return new MigrateResult { Success = false, Message = "请选择有效的目标目录。" };
+        if (string.IsNullOrWhiteSpace(req.TargetDir) || !Path.IsPathFullyQualified(req.TargetDir))
+            return new MigrateResult { Message = "请选择有效的目标目录（完整路径）。" };
 
-        if (IsOverwatchRunning() && !req.ForceWhileRunning)
-            return new MigrateResult { Success = false, Message = "检测到《守望先锋》正在运行，请先关闭游戏再迁移，以免游戏退出时覆盖配置文件。" };
+        if (!Monitor.TryEnter(_migrationGate))
+            return new MigrateResult { Message = "已有迁移任务正在进行，请等待完成。" };
 
-        var targetDir = Path.GetFullPath(req.TargetDir).TrimEnd('\\');
-        var currentIniPath = ReadIniVideoPath();
-        var sourceDir = !string.IsNullOrWhiteSpace(settings.CustomVideoDir)
-            ? settings.CustomVideoDir
-            : (!string.IsNullOrWhiteSpace(currentIniPath) ? currentIniPath : _defaultVideoPath);
-
-        sourceDir = Path.GetFullPath(sourceDir).TrimEnd('\\');
-        Directory.CreateDirectory(targetDir);
-
-        var copied = 0;
-        var skipped = 0;
-        var deleted = 0;
-
-        if (!string.Equals(sourceDir, targetDir, StringComparison.OrdinalIgnoreCase) && Directory.Exists(sourceDir))
+        try
         {
-            foreach (var srcInfo in EnumerateVideoFiles(sourceDir))
+            if (!req.ForceWhileRunning && IsOverwatchRunning())
+                return new MigrateResult { Message = "检测到《守望先锋》正在运行，请先关闭游戏再迁移。" };
+
+            var sourceDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(GetActiveVideoPath(settings)));
+            var targetDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(req.TargetDir));
+            return MigrateDirectory(sourceDir, targetDir, req);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return new MigrateResult { Message = $"迁移中止，原视频已保留。{ex.Message}" };
+        }
+        finally
+        {
+            Monitor.Exit(_migrationGate);
+        }
+    }
+
+    private MigrateResult MigrateDirectory(string sourceDir, string targetDir, MigrateRequest req)
+    {
+        Directory.CreateDirectory(targetDir);
+        var result = new MigrateResult { SourceDir = sourceDir, TargetDir = targetDir };
+        var videos = new List<(string Source, string Target)>();
+
+        if (!string.Equals(sourceDir, targetDir, StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var file in EnumerateVideoFiles(sourceDir))
             {
-                if (!IsOverwatchVideoFile(srcInfo.FullName, out _))
+                if (!IsOverwatchVideoFile(file.FullName, out _))
                 {
-                    skipped++;
+                    result.SkippedCount++;
                     continue;
                 }
-                var srcFile = srcInfo.FullName;
-                var fileName = srcInfo.Name;
-                var dstFile = Path.Combine(targetDir, fileName);
 
-                if (File.Exists(dstFile))
+                var target = Path.Combine(targetDir, file.Name);
+                if (File.Exists(target))
                 {
-                    var dstInfo = new FileInfo(dstFile);
-                    if (dstInfo.Length == srcInfo.Length)
-                    {
-                        skipped++;
-                        if (req.DeleteSource)
-                        {
-                            File.Delete(srcFile);
-                            deleted++;
-                        }
-                        continue;
-                    }
+                    VerifyVideo(file.FullName, target);
+                    result.SkippedCount++;
                 }
-
-                File.Copy(srcFile, dstFile, overwrite: true);
-                var verifiedInfo = new FileInfo(dstFile);
-                if (verifiedInfo.Length != srcInfo.Length)
-                    throw new IOException($"文件校验失败：{fileName}");
-
-                copied++;
-                if (req.DeleteSource)
+                else
                 {
-                    File.Delete(srcFile);
-                    deleted++;
+                    CopyVerifiedVideo(file.FullName, target);
+                    result.CopiedCount++;
+                }
+                videos.Add((file.FullName, target));
+            }
+        }
+
+        // 复制期间可能启动游戏。确认配置写入成功后才允许清理源目录。
+        if (!req.ForceWhileRunning && IsOverwatchRunning())
+            throw new IOException("游戏已启动，请关闭后重新迁移。");
+        result.BackupIniPath = UpdateVideoPath(targetDir);
+        if (!string.Equals(ReadIniVideoPath(), targetDir, StringComparison.OrdinalIgnoreCase))
+            throw new IOException("游戏配置中的视频路径校验失败。");
+
+        if (req.DeleteSource)
+        {
+            foreach (var (source, target) in videos)
+            {
+                try
+                {
+                    VerifyVideo(source, target, deleteSource: true);
+                    result.DeletedCount++;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // 配置已切换。文件被占用或变动时保留原件，继续处理其余视频。
                 }
             }
         }
 
-        var backupPath = UpdateVideoPath(targetDir);
-        return new MigrateResult
+        result.Success = true;
+        result.Message = $"迁移完成：复制 {result.CopiedCount} 个，跳过 {result.SkippedCount} 个，清理原文件 {result.DeletedCount} 个，已更新游戏配置。";
+        if (req.DeleteSource && result.DeletedCount < videos.Count)
+            result.Message += $"有 {videos.Count - result.DeletedCount} 个原文件未清理，请检查源目录 {sourceDir}。";
+        return result;
+    }
+
+    private static void CopyVerifiedVideo(string source, string target)
+    {
+        // 中断只留下临时文件，重试时不会把未写完的视频当作已有成品。
+        var temp = Path.Combine(Path.GetDirectoryName(target)!, Path.GetRandomFileName() + ".tmp");
+        using var input = File.OpenRead(source);
+        var output = File.Open(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        try
         {
-            Success = true,
-            Message = $"迁移完成：复制 {copied} 个，已存在跳过 {skipped} 个，清理原文件 {deleted} 个，已更新游戏配置。",
-            SourceDir = sourceDir,
-            TargetDir = targetDir,
-            BackupIniPath = backupPath,
-            CopiedCount = copied,
-            SkippedCount = skipped,
-            DeletedCount = deleted
-        };
+            using (output)
+            {
+                input.CopyTo(output);
+                output.Flush(flushToDisk: true);
+            }
+            File.SetLastWriteTimeUtc(temp, File.GetLastWriteTimeUtc(source));
+            VerifyVideo(source, temp);
+            File.Move(temp, target);
+        }
+        finally
+        {
+            File.Delete(temp);
+        }
+    }
+
+    private static void VerifyVideo(string source, string target, bool deleteSource = false)
+    {
+        if ((File.GetAttributes(target) & FileAttributes.ReparsePoint) != 0)
+            throw new IOException($"目标文件是链接，请更换目录：{Path.GetFileName(target)}");
+
+        // 锁定目标，避免校验后文件被替换，或目录别名指向同一文件时误删。
+        using var targetFile = File.OpenRead(target);
+        using var sourceFile = File.Open(source, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        if (sourceFile.Length != targetFile.Length ||
+            !SHA256.HashData(sourceFile).AsSpan().SequenceEqual(SHA256.HashData(targetFile)))
+        {
+            throw new IOException($"文件内容不一致：{Path.GetFileName(source)}。请检查目标目录的同名文件或更换目录后重试。");
+        }
+
+        if (deleteSource)
+            File.Delete(source);
     }
 
     [GeneratedRegex(@"^VideoPath\s*=\s*(.+)$", RegexOptions.IgnoreCase)]

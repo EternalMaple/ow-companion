@@ -1,3 +1,4 @@
+using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using OwPotgManager.Models;
@@ -34,6 +35,154 @@ internal static class Program
         return 0;
     }
 
+    private static void CheckMigrationSafety(string tempRoot)
+    {
+        var service = new OverwatchConfigService(Path.Combine(tempRoot, "MigrationDocs"));
+        var destination = Path.Combine(tempRoot, "MigrationTarget");
+        Directory.CreateDirectory(service.DefaultVideoPath);
+        Directory.CreateDirectory(destination);
+        Directory.CreateDirectory(Path.GetDirectoryName(service.SettingsIniPath)!);
+        const string originalIni = "[Render.13]\r\nFullScreenRefresh = \"144\"\r\n";
+        File.WriteAllText(service.SettingsIniPath, originalIni);
+        const string name = "tracer_26-12-14_19-30-00.mp4";
+        var source = Path.Combine(service.DefaultVideoPath, name);
+        var target = Path.Combine(destination, name);
+        byte[] original = [1, 2, 3, 4];
+        File.WriteAllBytes(source, original);
+        var settings = new AppSettings();
+        var request = new MigrateRequest { TargetDir = destination, ForceWhileRunning = true, DeleteSource = true };
+
+        // 同名同大小和同名不同大小的冲突都不能覆盖，也不能清理源文件。
+        foreach (byte[] conflict in new byte[][] { [4, 3, 2, 1], [7, 8] })
+        {
+            File.WriteAllBytes(target, conflict);
+            var result = service.MigrateVideos(settings, request);
+            if (result.Success || !File.ReadAllBytes(source).SequenceEqual(original) ||
+                !File.ReadAllBytes(target).SequenceEqual(conflict) || File.ReadAllText(service.SettingsIniPath) != originalIni)
+                throw new InvalidOperationException("同名冲突时必须保留双方文件和原配置。");
+        }
+
+        // 禁止替换配置文件，模拟复制完成后提交配置失败。
+        File.Delete(target);
+        using (File.OpenRead(service.SettingsIniPath))
+        {
+            var failed = service.MigrateVideos(settings, request);
+            if (failed.Success || !File.ReadAllBytes(source).SequenceEqual(original) ||
+                !File.ReadAllBytes(target).SequenceEqual(original) || File.ReadAllText(service.SettingsIniPath) != originalIni)
+                throw new InvalidOperationException("配置更新失败时原视频和配置应保持完整。");
+        }
+
+        var retry = service.MigrateVideos(settings, request);
+        if (!retry.Success || retry.CopiedCount != 0 || retry.DeletedCount != 1 || File.Exists(source) ||
+            !File.ReadAllBytes(target).SequenceEqual(original) || service.ReadIniVideoPath() != destination)
+            throw new InvalidOperationException($"迁移重试失败：{retry.Message}");
+
+        request.TargetDir = destination + Path.DirectorySeparatorChar;
+        var sameDirectory = service.MigrateVideos(settings, request);
+        if (!sameDirectory.Success || sameDirectory.DeletedCount != 0 || !File.ReadAllBytes(target).SequenceEqual(original))
+            throw new InvalidOperationException("目标与源目录相同时不得删除视频。");
+    }
+
+    private static void CheckBatchClipboard(HttpClient http, string baseUrl, FfmpegService exports, List<string[]> writes)
+    {
+        var request = new ExportRequest
+        {
+            Mode = "copy",
+            VideoId = "tracer_26-12-14_19-30-00.mp4",
+            OutputName = "同名高光",
+            DeferClipboard = true
+        };
+        string StartCopy()
+        {
+            using var response = http.PostAsJsonAsync(baseUrl + "api/export", request).GetAwaiter().GetResult();
+            response.EnsureSuccessStatusCode();
+            return response.Content.ReadFromJsonAsync<ExportJobStatus>().GetAwaiter().GetResult()!.JobId;
+        }
+
+        // 无效参数不能退化为整段导出，也不能生成超出用户要求的文件。
+        var invalidRequests = new[]
+        {
+            new ExportRequest { VideoId = request.VideoId, Mode = "copy", TrimStartSec = 2, TrimEndSec = 1 },
+            new ExportRequest { VideoId = request.VideoId, TargetSizeMb = 0.5 }
+        };
+        foreach (var invalidRequest in invalidRequests)
+        {
+            using var response = http.PostAsJsonAsync(baseUrl + "api/export", invalidRequest).GetAwaiter().GetResult();
+            if (response.StatusCode != System.Net.HttpStatusCode.BadRequest)
+                throw new InvalidOperationException("应拒绝无效的裁剪参数或目标体积。");
+        }
+
+        var ids = new[] { StartCopy(), StartCopy() };
+        if (!SpinWait.SpinUntil(() => ids.All(id => exports.GetJobStatus(id)?.State == "completed"), 5000))
+            throw new InvalidOperationException("批量复制未完成。");
+        var paths = ids.Select(id => exports.GetJobStatus(id)!.OutputPath).ToArray();
+        if (writes.Count != 0 || paths[0] == paths[1] || paths.Any(path => new FileInfo(path).Length != 4) ||
+            exports.CancelJob(ids[0]))
+            throw new InvalidOperationException("同名输出、延迟复制或任务终态异常。");
+
+        var endpoint = baseUrl + "api/export/copy-clipboard";
+        using var invalid = http.PostAsJsonAsync(endpoint, new { jobIds = new[] { ids[0], "missing" } }).GetAwaiter().GetResult();
+        if (invalid.StatusCode != System.Net.HttpStatusCode.BadRequest || writes.Count != 0)
+            throw new InvalidOperationException("无效任务不能触发部分复制。");
+        using var batch = http.PostAsJsonAsync(endpoint, new { jobIds = ids }).GetAwaiter().GetResult();
+        batch.EnsureSuccessStatusCode();
+        if (writes.Count != 1 || !writes[0].SequenceEqual(paths))
+            throw new InvalidOperationException("应按队列次序一次复制全部成品。");
+
+        request.DeferClipboard = false;
+        var single = StartCopy();
+        if (!SpinWait.SpinUntil(() => exports.GetJobStatus(single)?.CopiedToClipboard == true, 5000) ||
+            writes.Count != 2 || !writes[1].SequenceEqual(new[] { exports.GetJobStatus(single)!.OutputPath }))
+            throw new InvalidOperationException("单文件导出应自动复制。");
+
+        var webmSource = Path.Combine(exports.ClipboardTempDir, "测试.WEBM");
+        File.WriteAllBytes(webmSource, [0x1A, 0x45, 0xDF, 0xA3]);
+        var webm = exports.StartExportJob(webmSource, new ExportRequest { Mode = "copy", OutputName = "保留格式" },
+            new FfmpegResolution(false, "", ""));
+        if (!SpinWait.SpinUntil(() => exports.GetJobStatus(webm.JobId)?.State == "completed", 5000) ||
+            !webm.OutputPath.EndsWith(".webm", StringComparison.Ordinal) ||
+            !File.ReadAllBytes(webm.OutputPath).SequenceEqual(File.ReadAllBytes(webmSource)))
+            throw new InvalidOperationException("WebM 无损复制应保留扩展名和原始内容。");
+
+        var capped = new ExportRequest { TargetSizeMb = 1 };
+        FfmpegService.ValidateExportSize(capped, 1048576);
+        foreach (var bytes in new long[] { 0, 1048577 })
+        {
+            try
+            {
+                FfmpegService.ValidateExportSize(capped, bytes);
+                throw new InvalidOperationException("应拒绝空文件和超出目标体积的成品。");
+            }
+            catch (InvalidDataException) { }
+        }
+    }
+
+    private static void CheckBatchMetadata(HttpClient http, string baseUrl, MetadataStore store, string directory)
+    {
+        const string video = "tracer_26-12-14_19-30-00.mp4";
+        var duplicate = new { ids = new[] { video, video, "missing.mp4" }, tag = "五杀" };
+        using var response = http.PostAsJsonAsync(baseUrl + "api/videos/batch-tag", duplicate).GetAwaiter().GetResult();
+        response.EnsureSuccessStatusCode();
+        using var result = JsonDocument.Parse(response.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+        if (result.RootElement.GetProperty("updated").GetInt32() != 0 || result.RootElement.GetProperty("missing").GetInt32() != 1)
+            throw new InvalidOperationException("重复标签或缺失文件计数异常。");
+
+        // 文件锁阻止替换时，已写入的标签与内存副本都应保留。
+        using (File.OpenRead(Path.Combine(directory, "metadata.json")))
+        {
+            try
+            {
+                store.AddVideoTag([video], "重试");
+                throw new InvalidOperationException("锁定标注文件时应报告保存失败。");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+        if (store.GetMetadata(video).Tags.Contains("重试") ||
+            store.AddVideoTag([video, video], "重试") != 1 ||
+            !new MetadataStore(directory).GetMetadata(video).Tags.SequenceEqual(new[] { "五杀", "重试" }))
+            throw new InvalidOperationException("批量标签保存重试或重新加载异常。");
+    }
+
     private static int RunSmokeTest()
     {
         var tempRoot = Path.Combine(Path.GetTempPath(), "OwPotgSmoke_" + Guid.NewGuid().ToString("N")[..8]);
@@ -49,6 +198,7 @@ internal static class Program
                 throw new InvalidOperationException($"HeroParser mismatch: ({h1},{d1}) / ({h2},{d2}) / ({h3}) / ({h4})");
 
             // 2. INI parsing/updating & migration on temp directory
+            CheckMigrationSafety(tempRoot);
             var fakeDocs = Path.Combine(tempRoot, "Docs");
             var fakeOldVid = Path.Combine(fakeDocs, "Overwatch", "videos", "overwatch");
             var fakeIniDir = Path.Combine(fakeDocs, "Overwatch", "Settings");
@@ -83,13 +233,15 @@ internal static class Program
             // 3. LocalApiServer startup & /api/status
             var dashenStore = new DashenCredentialStore(Path.Combine(tempRoot, "DashenAppData"));
             using var dashenClient = new DashenStatsClient(Path.Combine(tempRoot, "DashenAppData"));
+            var exports = new FfmpegService(Path.Combine(tempRoot, "ClipboardExports"));
+            var clipboardWrites = new List<string[]>();
             using var server = new LocalApiServer(
                 owConfig,
                 store,
-                new FfmpegService(),
+                exports,
                 _ => null,
                 _ => null,
-                _ => { },
+                clipboardWrites.Add,
                 dashenStore,
                 dashenClient);
             server.Start();
@@ -107,6 +259,17 @@ internal static class Program
                 || !videosJson.Contains("\"filteredOutCount\":1"))
                 throw new InvalidOperationException($"API response unexpected: {statusJson} | {videosJson}");
 
+            using (var library = JsonDocument.Parse(http.GetStringAsync(server.BaseUrl + "api/status?includeVideos=true").GetAwaiter().GetResult()))
+            {
+                var root = library.RootElement;
+                var status = root.GetProperty("status");
+                if (root.GetProperty("videos").GetArrayLength() != 1 || root.GetProperty("filteredOutCount").GetInt32() != 1 ||
+                    string.IsNullOrWhiteSpace(root.GetProperty("videos")[0].GetProperty("mediaVersion").GetString()) ||
+                    status.GetProperty("videoCount").GetInt32() != 1 || status.GetProperty("totalSizeBytes").GetInt64() != 4)
+                    throw new InvalidOperationException("视频列表与目录统计不一致。");
+            }
+            CheckBatchClipboard(http, server.BaseUrl, exports, clipboardWrites);
+
             // 4. Batch tag & cache info checks
             var tagContent = new StringContent(
                 "{\"ids\":[\"tracer_26-12-14_19-30-00.mp4\"],\"tag\":\"五杀\"}",
@@ -114,6 +277,7 @@ internal static class Program
                 "application/json");
             var tagResp = http.PostAsync(server.BaseUrl + "api/videos/batch-tag", tagContent).GetAwaiter().GetResult();
             tagResp.EnsureSuccessStatusCode();
+            CheckBatchMetadata(http, server.BaseUrl, store, Path.Combine(tempRoot, "AppData"));
             var videosAfterTag = http.GetStringAsync(server.BaseUrl + "api/videos").GetAwaiter().GetResult();
             var cacheJson = http.GetStringAsync(server.BaseUrl + "api/cache/info").GetAwaiter().GetResult();
             if (!videosAfterTag.Contains("\\u4E94\\u6740") && !videosAfterTag.Contains("五杀"))
@@ -302,6 +466,13 @@ internal static class Program
                 var second = mockClient.QueryPlayerOverviewAsync(loadedCred, req, CancellationToken.None).GetAwaiter().GetResult();
                 if (first.FromCache || !second.FromCache || mockHandler.CallCount != 3 || first.BattleTag != "Smoke#1234")
                     throw new InvalidOperationException($"CustomerToken skip or 5-min cache failed: calls={mockHandler.CallCount}, firstCache={first.FromCache}, secondCache={second.FromCache}");
+
+                req.Refresh = true;
+                var refreshed = mockClient.QueryPlayerOverviewAsync(loadedCred, req, CancellationToken.None).GetAwaiter().GetResult();
+                req.Refresh = false;
+                var cached = mockClient.QueryPlayerOverviewAsync(loadedCred, req, CancellationToken.None).GetAwaiter().GetResult();
+                if (refreshed.FromCache || !cached.FromCache || mockHandler.CallCount != 6)
+                    throw new InvalidOperationException("手动刷新应请求新数据，后续普通查询应复用缓存。");
             }
 
             using (var guardClient = new DashenStatsClient(Path.Combine(tempRoot, "GuardDashen"), new MockDashenHttpHandler(_ => (System.Net.HttpStatusCode.TooManyRequests, "{\"code\":429}"))))
@@ -479,13 +650,15 @@ internal static class Program
                     throw new InvalidOperationException("Own-account QueryMatchDetailAsync failed to parse non-/customer/ match detail.");
             }
 
-            // Real NetEase schemas: UpdateSelfCustomerToken DPAPI roundtrip, guideCountData array, presetsHeroUseSummaryList + statAveCount, queryMatchList top-level array + countRoot matchList dedup, and shared-match friend recovery
-            dashenStore.UpdateSelfCustomerToken("  self-tok-dpapi-1  ");
+            // 检查凭证读写、登录隔离、战绩去重和同局好友恢复。
+            dashenStore.UpdateSelfProfile(loadedCred, null, "  self-tok-dpapi-1  ");
+            var staleLogin = new DashenCredential { RoleId = loadedCred.RoleId, Token = "expired-login" };
+            dashenStore.UpdateSelfProfile(staleLogin, "Other#1234", "other-token");
             var afterSelfTokCred = dashenStore.Load();
             if (afterSelfTokCred == null || afterSelfTokCred.SelfCustomerToken != "self-tok-dpapi-1" ||
                 afterSelfTokCred.Token != secretToken || afterSelfTokCred.RoleId != "role-smoke-1" ||
                 afterSelfTokCred.SavedBattleTag != "Smoke#1234")
-                throw new InvalidOperationException("DashenCredentialStore.UpdateSelfCustomerToken DPAPI roundtrip failed.");
+                throw new InvalidOperationException("本人凭证写入或过期登录隔离失败。");
 
             const string realCountJson = "{\"code\":0,\"data\":{\"bnetId\":\"987654321\",\"guideCountData\":[{\"roleType\":\"healer\",\"lastRankInfo\":{\"rank_name\":\"Platinum\",\"rank_sub_tier\":5,\"rankScore\":395},\"maxRankInfo\":{\"rank_name\":\"Platinum\",\"rank_sub_tier\":5},\"matchSum\":67,\"winRate\":\"64.18\"}],\"presetsHeroUseSummaryList\":[{\"heroGuid\":\"207165582859042819\",\"matchSum\":10,\"winRate\":\"60.0\",\"gameTime\":4200,\"statAveCount\":{\"aveKill\":18.5,\"aveDeath\":5.2,\"aveHeroDamage\":8500}}],\"matchList\":[{\"matchId\":\"m-dup-1\",\"mapGuid\":\"576460752303424195\",\"heroGuid\":\"207165582859042819\",\"matchRet\":0,\"gameMode\":\"SportPreset\",\"instanceType\":\"IT_RANKED\",\"beginTs\":1760005000000,\"gameTimeSec\":510}]}}";
             const string realListJson = "{\"code\":0,\"data\":[{\"matchId\":\"m-dup-1\",\"mapGuid\":\"576460752303424195\",\"heroGuid\":\"207165582859042819\",\"matchRet\":0,\"gameMode\":\"SportPreset\",\"instanceType\":\"IT_RANKED\",\"beginTs\":1760005000000,\"gameTimeSec\":510,\"rankInfo\":{\"rank_name\":\"Platinum\",\"rank_sub_tier\":5}},{\"matchId\":\"m-real-loss\",\"mapGuid\":\"576460752303424195\",\"heroGuid\":\"207165582859042819\",\"matchRet\":-1,\"gameMode\":\"SportPreset\",\"instanceType\":\"IT_RANKED\",\"beginTs\":1760003000000,\"gameTimeSec\":480},{\"matchId\":\"m-real-win\",\"mapGuid\":\"576460752303424195\",\"heroGuid\":\"207165582859042819\",\"matchRet\":1,\"gameMode\":\"SportPreset\",\"instanceType\":\"IT_RANKED\",\"beginTs\":1760007000000,\"gameTimeSec\":600}]}";
@@ -724,6 +897,17 @@ internal static class Program
                 _ = iter3Client.QueryMatchDetailAsync(numericCred, "cust-other-777", "m-has-self-id", "sport", CancellationToken.None).GetAwaiter().GetResult();
                 if (iter3Client.TryGetCachedSelfCustomerToken(numericCred.RoleId) != "cust-true-self")
                     throw new InvalidOperationException("Regression 1b failed: matching cred.RoleId did not harvest true self CustomerToken.");
+
+                // 切号后应重新按当前角色解析磁盘中的对局，延续本人身份校验。
+                var detailCalls = iter3DetailHandler.CallCount;
+                iter3Client.ClearAuthCaches();
+                if (iter3Client.TryGetCachedSelfCustomerToken(numericCred.RoleId) != null)
+                    throw new InvalidOperationException("切号未清除本人令牌。");
+                foreach (var matchId in new[] { "m-other-only", "m-has-self-id" })
+                    _ = iter3Client.QueryMatchDetailAsync(numericCred, "cust-other-777", matchId, "sport").GetAwaiter().GetResult();
+                if (iter3DetailHandler.CallCount != detailCalls ||
+                    iter3Client.TryGetCachedSelfCustomerToken(numericCred.RoleId) != "cust-true-self")
+                    throw new InvalidOperationException("切号后未能从磁盘缓存重新识别本人。");
 
                 // (4) ClearAllCaches must clear _selfCustomerTokenCache while preserving Blocked403
                 iter3Client.TripBlocked403ForTest();

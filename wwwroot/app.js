@@ -7,24 +7,27 @@ const state = {
   presetTags: [],
   seasons: [],
   videos: [],
+  galleryReqSeq: 0,
   filteredOutCount: 0,
   activeTagFilter: '',
   batchMode: false,
   selectedIds: new Set(),
   currentVideo: null,
   exportVideo: null,
+  cutReqSeq: 0,
   exportQueue: [],
-  exportQueueIdx: 0,
   exportMode: 'target_size',
   exportDest: 'clipboard',
   manualTrimMode: false,
   outroKeepSec: 4.5,
   outroFullSec: 7.4,
   exportJobId: null,
-  exportTimer: null,
+  exportActive: false,
+  exportCancelRequested: false,
+  clipboardJobIds: [],
   lastExportedPath: '',
   quickExportJobId: null,
-  quickExportTimer: null,
+  quickExportActive: false,
   quickExportAutoHideTimer: null,
   quickExportLastOutputPath: '',
   controlMemos: [],
@@ -79,28 +82,33 @@ function effectiveTitle(v) {
 }
 
 async function loadAll() {
+  const reqId = ++state.galleryReqSeq;
   try {
-    const [statusData, videosData] = await Promise.all([
-      api('/api/status'),
-      api('/api/videos')
-    ]);
+    const statusData = await api('/api/status?includeVideos=true');
+    if (reqId !== state.galleryReqSeq) return;
+    if (state.status?.activeVideoPath !== statusData.status.activeVideoPath) state.selectedIds.clear();
     state.status = statusData.status;
     state.settings = statusData.settings;
     state.heroes = statusData.heroes || [];
     state.maps = statusData.maps || [];
     state.presetTags = statusData.presetTags || [];
     state.seasons = statusData.seasons || [];
-    state.videos = videosData.videos || [];
-    state.filteredOutCount = videosData.filteredOutCount || 0;
+    state.videos = statusData.videos || [];
+    if (state.selectedIds.size) {
+      const available = new Set(state.videos.map(v => v.id));
+      for (const id of state.selectedIds) {
+        if (!available.has(id)) state.selectedIds.delete(id);
+      }
+    }
+    state.filteredOutCount = statusData.filteredOutCount || 0;
 
     renderTopbar();
     populateSelectors();
     renderHeroStatsBar();
     renderTagFilterBar();
-    renderBatchBar();
     renderGallery();
   } catch (err) {
-    showToast(`加载失败：${err.message}`);
+    if (reqId === state.galleryReqSeq) showToast(`加载失败：${err.message}`);
   }
 }
 
@@ -205,10 +213,42 @@ function renderHeroStatsBar() {
   });
 }
 
-function renderBatchBar() {
+function selectedVisibleVideos(list = getFilteredVideos()) {
+  return list.filter(video => state.selectedIds.has(video.id));
+}
+
+async function tagSelectedVideos(ids, tag) {
+  const result = await api('/api/videos/batch-tag', { method: 'POST', body: JSON.stringify({ ids, tag }) });
+  const missing = result.missing ? `，${result.missing} 个文件已不可用` : '';
+  showToast(`已为 ${result.updated} 个视频新增标签「${tag}」${missing}`);
+  await loadAll();
+}
+
+async function deleteSelectedVideos() {
+  const ids = selectedVisibleVideos().map(v => v.id);
+  if (!ids.length || !confirm(`确定将选中的 ${ids.length} 个视频移入回收站吗？`)) return;
+  try {
+    const result = await api('/api/videos/batch-delete', { method: 'POST', body: JSON.stringify({ ids }) });
+    const failed = result.failed ? `，${result.failed} 个未移入` : '';
+    showToast(`已将 ${result.deleted} 个视频移入回收站${failed}`);
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    // 刷新时仅移除已经不存在的选中项，方便重试失败的文件。
+    await loadAll();
+  }
+}
+
+function batchCountText(list) {
+  const visible = selectedVisibleVideos(list).length;
+  const hidden = state.selectedIds.size - visible;
+  return hidden ? `已选 ${visible} 个可见视频（另有 ${hidden} 个隐藏，不参与操作）` : `已选 ${visible} 个`;
+}
+
+function renderBatchBar(list) {
   $('btnToggleBatch').classList.toggle('btn-accent', state.batchMode);
   $('batchBar').classList.toggle('hidden', !state.batchMode);
-  $('batchCountText').textContent = `已选 ${state.selectedIds.size} 个`;
+  if (state.batchMode) $('batchCountText').textContent = batchCountText(list);
 }
 
 function videoTimestampMs(v) {
@@ -277,8 +317,14 @@ function getFilteredVideos() {
   return list;
 }
 
+// 文件被替换或切换目录后，浏览器需要重新加载同名视频和缩略图。
+function mediaQuery(video) {
+  return `name=${encodeURIComponent(video.id)}&v=${encodeURIComponent(video.mediaVersion)}`;
+}
+
 function renderGallery() {
   const list = getFilteredVideos();
+  renderBatchBar(list);
   const totalBytes = list.reduce((acc, v) => acc + v.sizeBytes, 0);
   const filteredNote = state.filteredOutCount > 0 ? ` · 已忽略 ${state.filteredOutCount} 个非守望视频` : '';
   $('statsText').textContent = `显示 ${list.length} / ${state.videos.length} 个视频 · 共 ${formatBytes(totalBytes)}${filteredNote}`;
@@ -302,10 +348,10 @@ function renderGallery() {
     card.dataset.id = v.id;
 
     const hero = effectiveHero(v) || '未识别英雄';
-    const encodedId = encodeURIComponent(v.id);
+    const query = mediaQuery(v);
     const thumbHtml = useFfmpegThumb
-      ? `<img src="/media/thumb?name=${encodedId}" loading="lazy" alt="" onerror="this.outerHTML='<div class=thumb-placeholder>点击播放</div>'" />`
-      : `<video src="/media/video?name=${encodedId}#t=3.8" preload="metadata" muted playsinline></video>`;
+      ? `<img src="/media/thumb?${query}" loading="lazy" alt="" onerror="this.outerHTML='<div class=thumb-placeholder>点击播放</div>'" />`
+      : `<video src="/media/video?${query}#t=3.8" preload="metadata" muted playsinline></video>`;
 
     const mapName = effectiveMap(v);
     const mapTag = mapName ? `<span class="tag-pill map">${escapeHtml(mapName)}</span>` : '';
@@ -342,7 +388,7 @@ function renderGallery() {
     card.querySelectorAll('[data-action="play"]').forEach(el => {
       el.onclick = () => {
         if (state.batchMode) {
-          toggleCardSelect(v.id);
+          toggleCardSelect(card, list);
         } else {
           openPlayerModal(v);
         }
@@ -356,7 +402,7 @@ function renderGallery() {
         if (state.batchMode) return;
         hoverTimer = setTimeout(() => {
           previewVideo = document.createElement('video');
-          previewVideo.src = `/media/video?name=${encodedId}#t=4`;
+          previewVideo.src = `/media/video?${query}#t=4`;
           previewVideo.muted = true;
           previewVideo.autoplay = true;
           previewVideo.loop = true;
@@ -387,11 +433,18 @@ function renderGallery() {
   });
 }
 
-function toggleCardSelect(id) {
-  if (state.selectedIds.has(id)) state.selectedIds.delete(id);
-  else state.selectedIds.add(id);
-  renderBatchBar();
-  renderGallery();
+function setCardSelected(card, selected) {
+  const id = card.dataset.id;
+  if (selected) state.selectedIds.add(id);
+  else state.selectedIds.delete(id);
+  card.classList.toggle('selected', selected);
+  card.querySelector('.select-check').textContent = selected ? '✓' : '';
+}
+
+function toggleCardSelect(card, list) {
+  // 仅更新选中标记，保留已加载的图片和视频节点。
+  setCardSelected(card, !state.selectedIds.has(card.dataset.id));
+  renderBatchBar(list);
 }
 
 async function toggleFavorite(v) {
@@ -471,8 +524,7 @@ function showQuickExportToast() {
 }
 
 function handleQuickExportTerminal(status) {
-  clearInterval(state.quickExportTimer);
-  state.quickExportTimer = null;
+  state.quickExportActive = false;
   state.quickExportJobId = null;
 
   const toast = $('quickExportToast');
@@ -509,23 +561,25 @@ function handleQuickExportTerminal(status) {
   }
 }
 
-async function pollQuickExportStatus() {
-  const jobId = state.quickExportJobId;
-  if (!jobId) return;
-  try {
-    const status = await api(`/api/export/status?jobId=${encodeURIComponent(jobId)}`);
-    if (state.quickExportJobId !== jobId) return;
-    const pct = Math.max(0, Math.min(100, Number(status.progressPercent) || 0));
-    $('quickExpFill').style.width = `${pct}%`;
-    $('quickExpPct').textContent = `${pct}%`;
-    if (status.message) $('quickExpMsg').textContent = status.message;
-    if (status.state !== 'running') {
-      handleQuickExportTerminal(status);
+// 串行查询进度，避免慢响应重复触发下一项导出。
+async function waitForExport(job, onProgress) {
+  let failures = 0;
+  while (job.state === 'running') {
+    await new Promise(resolve => setTimeout(resolve, failures ? 1200 : 450));
+    try {
+      job = await api(`/api/export/status?jobId=${encodeURIComponent(job.jobId)}`, {
+        signal: AbortSignal.timeout(5000)
+      });
+      failures = 0;
+    } catch (err) {
+      failures++;
+      if (failures >= 3) throw new Error(`无法确认导出状态，任务可能仍在运行：${err.message}`);
+      onProgress(job.progressPercent, `进度查询失败，正在重试（${failures}/2）`);
+      continue;
     }
-  } catch (err) {
-    if (state.quickExportJobId !== jobId) return;
-    handleQuickExportTerminal({ state: 'failed', message: `进度查询失败：${err.message}` });
+    onProgress(job.progressPercent, job.message);
   }
+  return job;
 }
 
 async function startQuickClipboardExport(video, preset) {
@@ -534,7 +588,7 @@ async function startQuickClipboardExport(video, preset) {
     showToast('未检测到 FFmpeg，无法执行后台快速压制导出（请先配置 FFmpeg 或使用完整版）');
     return;
   }
-  if (state.quickExportJobId) {
+  if (state.quickExportActive) {
     showToast('已有后台快速导出任务正在进行，请稍候或先取消');
     return;
   }
@@ -558,7 +612,8 @@ async function startQuickClipboardExport(video, preset) {
   $('quickExpFill').style.width = '0%';
   $('quickExpMsg').textContent = `准备处理：${video.fileName}`;
   $('btnQuickExpCancel').classList.remove('hidden');
-  $('btnQuickExpCancel').disabled = false;
+  state.quickExportActive = true;
+  $('btnQuickExpCancel').disabled = true;
   $('btnQuickExpRecopy').classList.add('hidden');
   $('btnQuickExpClose').classList.add('hidden');
   showQuickExportToast();
@@ -586,12 +641,13 @@ async function startQuickClipboardExport(video, preset) {
     };
     const job = await api('/api/export', { method: 'POST', body: JSON.stringify(payload) });
     state.quickExportJobId = job.jobId;
-    if (job.state !== 'running') {
-      handleQuickExportTerminal(job);
-      return;
-    }
-    clearInterval(state.quickExportTimer);
-    state.quickExportTimer = setInterval(pollQuickExportStatus, 400);
+    $('btnQuickExpCancel').disabled = false;
+    const result = await waitForExport(job, (pct, message) => {
+      $('quickExpFill').style.width = `${pct}%`;
+      $('quickExpPct').textContent = `${pct}%`;
+      $('quickExpMsg').textContent = message;
+    });
+    handleQuickExportTerminal(result);
   } catch (err) {
     handleQuickExportTerminal({ state: 'failed', message: err.message || '启动快速导出失败' });
   }
@@ -606,7 +662,7 @@ function openPotgContextMenu(video, clientX, clientY) {
   const parts = [];
 
   if (isMultiSelected) {
-    parts.push(`<div class="context-menu-header">${escapeHtml(`已选中 ${state.selectedIds.size} 个视频`)}</div>`);
+    parts.push(`<div class="context-menu-header">${escapeHtml(batchCountText())}</div>`);
     parts.push(`<button type="button" class="context-menu-item" role="menuitem" data-ctx="batch-tag">${escapeHtml('🏷 批量打标签')}</button>`);
     parts.push(`<button type="button" class="context-menu-item danger" role="menuitem" data-ctx="batch-delete">${escapeHtml('🗑 批量移入回收站')}</button>`);
     parts.push(`<div class="context-menu-sep" role="separator"></div>`);
@@ -658,26 +714,18 @@ function openPotgContextMenu(video, clientX, clientY) {
           if (!confirm(`确定将 "${video.fileName}" 移入回收站吗？`)) return;
           await api(`/api/videos?name=${encodeURIComponent(video.id)}`, { method: 'DELETE' });
           state.selectedIds.delete(video.id);
-          renderBatchBar();
+
           showToast('已移入回收站');
           await loadAll();
         } else if (action === 'batch-tag') {
-          const ids = [...state.selectedIds];
+          const ids = selectedVisibleVideos().map(v => v.id);
           if (!ids.length) return;
           const tag = prompt(`请输入要为选中的 ${ids.length} 个视频添加的标签：`, '');
           const cleanTag = (tag || '').trim();
           if (!cleanTag) return;
-          await api('/api/videos/batch-tag', { method: 'POST', body: JSON.stringify({ ids, tag: cleanTag }) });
-          showToast(`已为 ${ids.length} 个视频添加标签 "${cleanTag}"`);
-          await loadAll();
+          await tagSelectedVideos(ids, cleanTag);
         } else if (action === 'batch-delete') {
-          const ids = [...state.selectedIds];
-          if (!ids.length || !confirm(`确定将选中的 ${ids.length} 个视频移入回收站吗？`)) return;
-          await api('/api/videos/batch-delete', { method: 'POST', body: JSON.stringify({ ids }) });
-          state.selectedIds.clear();
-          renderBatchBar();
-          showToast(`已将 ${ids.length} 个视频移入回收站`);
-          await loadAll();
+          await deleteSelectedVideos();
         }
       } catch (err) {
         showToast(err.message || '操作失败');
@@ -692,7 +740,7 @@ function openPlayerModal(v) {
   $('playerOrigName').textContent = `原文件：${v.fileName}`;
 
   const player = $('videoPlayer');
-  player.src = `/media/video?name=${encodeURIComponent(v.id)}`;
+  player.src = `/media/video?${mediaQuery(v)}`;
   player.playbackRate = 1;
   document.querySelectorAll('.speed-btn').forEach(b => b.classList.toggle('active', b.dataset.rate === '1'));
 
@@ -774,7 +822,9 @@ function updateExportPreview() {
   }
   let name = $('expFileName').value.trim() || 'OW_Highlight';
   name = name.replace(/[\\/:*?"<>|]/g, '_').replace(/\.(mp4|webm|gif)$/i, '');
-  const ext = state.exportMode === 'gif' ? '.gif' : '.mp4';
+  let ext = '.mp4';
+  if (state.exportMode === 'gif') ext = '.gif';
+  if (state.exportMode === 'copy' && /\.webm$/i.test(state.exportVideo?.fileName)) ext = '.webm';
   $('expPreviewName').textContent = name + ext;
 }
 
@@ -801,11 +851,18 @@ function selectExportDest(dest) {
 }
 
 function openExportModal(v, initialTrimStart = null, queueList = null) {
+  if (state.exportActive) {
+    $('exportModal').classList.remove('hidden');
+    showToast('已有导出任务正在进行');
+    return;
+  }
+  state.cutReqSeq++;
+  $('btnAutoCut').disabled = false;
+  $('btnAutoCut').textContent = '自动识别切点';
   state.exportQueue = queueList && queueList.length > 0 ? queueList : [v];
-  state.exportQueueIdx = 0;
   state.exportVideo = state.exportQueue[0];
   state.lastExportedPath = '';
-  clearInterval(state.exportTimer);
+  state.clipboardJobIds = [];
 
   $('expOutputDir').value = state.settings?.defaultExportDir || '';
   const tpl = state.settings?.namingTemplate || '{hero}_{date}_{alias}';
@@ -884,26 +941,8 @@ function updateTargetBitrateHint() {
   $('targetBitrateHint').textContent = `按 ~15 秒片段估算：视频码率约 ${videoKbps} kbps + 音频 ${audioKbps} kbps（尊重当前自选分辨率与帧率）${warn}`;
 }
 
-async function startExport() {
-  if (!state.exportQueue.length) return;
-  state.exportQueueIdx = 0;
-  $('exportProgressBox').classList.remove('hidden');
-  $('exportDoneActions').classList.add('hidden');
-  $('btnStartExport').disabled = true;
-  $('btnCancelExport').classList.remove('hidden');
-  await runNextExportItem();
-}
-
-async function runNextExportItem() {
-  const v = state.exportQueue[state.exportQueueIdx];
-  state.exportVideo = v;
+function buildExportRequest(v) {
   const total = state.exportQueue.length;
-  const prefix = total > 1 ? `[${state.exportQueueIdx + 1}/${total}] ` : '';
-
-  $('expProgressFill').style.width = '0%';
-  $('expProgressPct').textContent = '0%';
-  $('expProgressText').textContent = `${prefix}正在启动导出：${v.fileName}...`;
-
   const tpl = state.settings?.namingTemplate || '{hero}_{date}_{alias}';
   const outName = total > 1 ? buildTemplateName(v, tpl) : $('expFileName').value.trim();
   let trimStart = null;
@@ -919,76 +958,104 @@ async function runNextExportItem() {
       trimOutro = Number($('expOutroSec').value);
   }
 
-  try {
-    const job = await api('/api/export', {
-      method: 'POST',
-      body: JSON.stringify({
-        videoId: v.id,
-        mode: state.exportMode,
-        outputToClipboard: state.exportDest === 'clipboard',
-        outputDir: $('expOutputDir').value.trim(),
-        outputName: outName,
-        overwrite: false,
-        customResolution: $('expCustomRes').value,
-        customFps: $('expCustomFps').value,
-        customCrf: Number($('expCustomCrf').value) || 23,
-        targetSizeMb: state.exportMode === 'target_size' ? (Number($('expTargetSizeMb').value) || 24) : null,
-        vertical9x16: $('expVertical9x16').checked,
-        verticalStyle: $('expVerticalStyle').value || 'blur_bg',
-        blurTopAuthor: $('expBlurTopAuthor').checked,
-        blurBottomBattleTag: $('expBlurBottomTag').checked,
-        gifQuality: $('expGifQuality').value,
-        trimStartSec: trimStart,
-        trimEndSec: trimEnd,
-        trimOutroSec: trimOutro
-      })
-    });
-    state.exportJobId = job.jobId;
-    if (job.state !== 'running') {
-      await handleExportTerminal(job);
-      return;
-    }
-    state.exportTimer = setInterval(pollExportStatus, 450);
-  } catch (err) {
-    $('btnStartExport').disabled = false;
-    $('btnCancelExport').classList.add('hidden');
-    $('expProgressText').textContent = prefix + err.message;
-  }
+  return {
+    videoId: v.id,
+    mode: state.exportMode,
+    outputToClipboard: state.exportDest === 'clipboard',
+    deferClipboard: total > 1 && state.exportDest === 'clipboard',
+    outputDir: $('expOutputDir').value.trim(),
+    outputName: outName,
+    overwrite: false,
+    customResolution: $('expCustomRes').value,
+    customFps: $('expCustomFps').value,
+    customCrf: Number($('expCustomCrf').value) || 23,
+    targetSizeMb: state.exportMode === 'target_size' ? (Number($('expTargetSizeMb').value) || 24) : null,
+    vertical9x16: $('expVertical9x16').checked,
+    verticalStyle: $('expVerticalStyle').value || 'blur_bg',
+    blurTopAuthor: $('expBlurTopAuthor').checked,
+    blurBottomBattleTag: $('expBlurBottomTag').checked,
+    gifQuality: $('expGifQuality').value,
+    trimStartSec: trimStart,
+    trimEndSec: trimEnd,
+    trimOutroSec: trimOutro
+  };
 }
 
-async function pollExportStatus() {
-  if (!state.exportJobId) return;
-  try {
-    const job = await api(`/api/export/status?jobId=${encodeURIComponent(state.exportJobId)}`);
-    const total = state.exportQueue.length;
-    const prefix = total > 1 ? `[${state.exportQueueIdx + 1}/${total}] ` : '';
-    $('expProgressFill').style.width = `${job.progressPercent}%`;
-    $('expProgressPct').textContent = `${job.progressPercent}%`;
-    $('expProgressText').textContent = prefix + job.message;
-    if (job.state !== 'running') {
-      clearInterval(state.exportTimer);
-      await handleExportTerminal(job);
-    }
-  } catch {
-    clearInterval(state.exportTimer);
-  }
+async function copyBatchToClipboard() {
+  const result = await api('/api/export/copy-clipboard', {
+    method: 'POST',
+    body: JSON.stringify({ jobIds: state.clipboardJobIds })
+  });
+  if (!result.ok || result.count !== state.clipboardJobIds.length) throw new Error('复制文件数量不符');
 }
 
-async function handleExportTerminal(job) {
-  const total = state.exportQueue.length;
-  const prefix = total > 1 ? `[${state.exportQueueIdx + 1}/${total}] ` : '';
-  $('expProgressFill').style.width = `${job.progressPercent}%`;
-  $('expProgressPct').textContent = `${job.progressPercent}%`;
-
-  if (job.state === 'completed') {
-    state.lastExportedPath = job.outputPath;
-    if (state.exportQueueIdx + 1 < total) {
-      state.exportQueueIdx++;
-      await runNextExportItem();
+async function startExport() {
+  if (!state.exportQueue.length || state.exportActive) return;
+  if (state.exportMode === 'target_size') {
+    const size = $('expTargetSizeMb').valueAsNumber;
+    if (!Number.isFinite(size) || size < 1 || size > 500) {
+      showToast('目标体积应为 1 至 500 MB');
       return;
     }
-    $('btnStartExport').disabled = false;
-    $('btnCancelExport').classList.add('hidden');
+  }
+  if (state.manualTrimMode) {
+    const start = $('expTrimStart');
+    const end = $('expTrimEnd');
+    if (start.validity.badInput || end.validity.badInput || start.valueAsNumber < 0 ||
+        (end.value && end.valueAsNumber <= Number(start.value) + 0.1)) {
+      showToast('开始时间不能小于 0，结束时间须比开始时间晚 0.1 秒以上');
+      return;
+    }
+  }
+  const requests = state.exportQueue.map(buildExportRequest);
+  const total = requests.length;
+  state.exportActive = true;
+  state.exportCancelRequested = false;
+  state.clipboardJobIds = [];
+  state.lastExportedPath = '';
+  $('exportProgressBox').classList.remove('hidden');
+  $('exportDoneActions').classList.add('hidden');
+  $('btnStartExport').disabled = true;
+  const cancel = $('btnCancelExport');
+  cancel.classList.remove('hidden');
+  const body = document.querySelector('#exportModal .modal-body');
+  body.inert = true;
+  let prefix = '';
+  try {
+    let job;
+    for (const [index, request] of requests.entries()) {
+      prefix = total > 1 ? `[${index + 1}/${total}] ` : '';
+      const update = (pct, message) => {
+        $('expProgressFill').style.width = `${pct}%`;
+        $('expProgressPct').textContent = `${pct}%`;
+        $('expProgressText').textContent = prefix + message;
+      };
+      update(0, `正在启动导出：${state.exportQueue[index].fileName}...`);
+      cancel.disabled = true;
+      const initial = await api('/api/export', { method: 'POST', body: JSON.stringify(request) });
+      state.exportJobId = initial.jobId;
+      cancel.disabled = false;
+      job = await waitForExport(initial, update);
+      state.exportJobId = null;
+      update(job.progressPercent, job.message);
+      if (job.state !== 'completed') return;
+      state.lastExportedPath = job.outputPath;
+      if (request.deferClipboard) state.clipboardJobIds.push(job.jobId);
+      if (state.exportCancelRequested && index + 1 < total) {
+        update(100, '当前项已完成，剩余任务已取消');
+        return;
+      }
+    }
+    cancel.disabled = true;
+    if (state.clipboardJobIds.length) {
+      try {
+        await copyBatchToClipboard();
+        job.copiedToClipboard = true;
+      } catch (err) {
+        $('expProgressText').textContent = `已导出 ${total} 个文件，复制失败：${err.message}。可点击“复制文件”重试。`;
+        return;
+      }
+    }
     let ratioInfo = formatBytes(job.outputSizeBytes);
     if (job.sourceSizeBytes > 0 && job.outputSizeBytes < job.sourceSizeBytes && total === 1) {
       const saved = ((1 - job.outputSizeBytes / job.sourceSizeBytes) * 100).toFixed(1);
@@ -998,24 +1065,28 @@ async function handleExportTerminal(job) {
       ? ' · 已自动复制到剪贴板，可直接 Ctrl+V 发给微信/QQ（关闭小助手后自动清理临时文件）'
       : '';
     if (total > 1) {
-      $('expProgressText').textContent = state.exportDest === 'clipboard'
+      $('expProgressText').textContent = requests[0].outputToClipboard
         ? `批量导出完成（共 ${total} 个文件）${clipNote}`
-        : `批量导出完成（共 ${total} 个文件）-> ${$('expOutputDir').value.trim()}`;
+        : `批量导出完成（共 ${total} 个文件）-> ${requests[0].outputDir}`;
     } else if (job.copiedToClipboard) {
-      $('expProgressText').textContent = `${job.message} (${ratioInfo})${clipNote}`;
+      $('expProgressText').textContent = `${job.message} (${ratioInfo})`;
     } else {
       $('expProgressText').textContent = `${job.message} (${ratioInfo}) -> ${job.outputPath}`;
     }
-    $('exportDoneActions').classList.remove('hidden');
-    if (job.copiedToClipboard) {
-      showToast('导出完成，已自动复制到剪贴板（关闭软件后自动清理临时文件）');
-    } else {
-      showToast(total > 1 ? `已完成 ${total} 个视频导出` : '导出完成');
+    showToast(job.copiedToClipboard ? `已复制 ${total} 个文件到剪贴板` : `已导出 ${total} 个视频`);
+  } catch (err) {
+    $('expProgressText').textContent = prefix + err.message;
+  } finally {
+    state.exportJobId = null;
+    state.exportActive = false;
+    // 队列中断时，已经生成的临时文件仍可手动复制。
+    if (state.clipboardJobIds.length && state.clipboardJobIds.length < total) {
+      $('expProgressText').textContent += `，可复制已完成的 ${state.clipboardJobIds.length} 个文件。`;
     }
-  } else {
+    $('exportDoneActions').classList.toggle('hidden', !state.lastExportedPath);
+    body.inert = false;
+    cancel.classList.add('hidden');
     $('btnStartExport').disabled = false;
-    $('btnCancelExport').classList.add('hidden');
-    $('expProgressText').textContent = prefix + job.message;
   }
 }
 
@@ -1514,6 +1585,7 @@ const CANONICAL_COMP_ROLES = [
 
 const statsState = {
   auth: null,
+  authReqSeq: 0,
   battleTag: '',
   gameMode: 'sport',
   season: null,
@@ -1720,9 +1792,14 @@ function syncStatsAutoRefresh() {
       stopStatsAutoRefresh(false);
       return;
     }
-    const tag = $('statsBattleTagInput').value.trim() || statsState.battleTag;
-    if (!tag || statsState.loadingPlayer) return;
-    queryPlayerStats(1, { append: false, silent: true });
+    // 输入框中的新名字须由用户提交，定时器只刷新已展示的玩家。
+    if (!statsState.profile || statsState.loadingPlayer || !statsState.auth?.authorized) return;
+    if (getCurrentStatsQueryParams().queryKey !== statsState.lastQueryKey) return;
+    queryPlayerStats(1, {
+      silent: true,
+      selfOverride: statsState.lastSelfMode,
+      customerTokenOverride: statsState.customerToken
+    });
   }, 15000);
 }
 
@@ -1803,9 +1880,11 @@ function renderStatsAuthUi() {
 }
 
 async function refreshStatsAuthStatus() {
+  const requestId = ++statsState.authReqSeq;
   stopStatsCooldownTimer();
   try {
     const auth = await dashenApi('/api/dashen/auth-status');
+    if (requestId !== statsState.authReqSeq) return;
     statsState.auth = auth;
     renderStatsAuthUi();
     if (auth.blocked403 || (auth.cooldownRemainingSec || 0) > 0) {
@@ -1827,6 +1906,7 @@ async function refreshStatsAuthStatus() {
       }, 1000);
     }
   } catch (err) {
+    if (requestId !== statsState.authReqSeq) return;
     $('statsAuthPill').textContent = '状态获取失败';
     $('statsAuthPill').className = 'pill err';
     $('statsAuthSummary').textContent = `无法获取授权状态：${err.message}`;
@@ -2191,10 +2271,24 @@ async function loadStatsFriends(force = false) {
   }
 }
 
-async function queryPlayerStats(targetPage = 1, { append = false, silent = false, customerTokenOverride = null, battleTagOverride = null, selfOverride = false } = {}) {
+function mergeMatches(first, second) {
+  const seen = new Set();
+  const result = [];
+  for (const match of [...first, ...second]) {
+    const key = match.matchId
+      ? `id:${match.matchId}`
+      : JSON.stringify([match.beginTs, match.mapName, match.heroName, match.gameMode, match.result]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(match);
+  }
+  return result;
+}
+
+async function queryPlayerStats(targetPage = 1, { append = false, silent = false, refresh = false, customerTokenOverride = null, battleTagOverride = null, selfOverride = false } = {}) {
   const params = getCurrentStatsQueryParams();
   const battleTag = battleTagOverride !== null ? String(battleTagOverride).trim() : params.battleTag;
-  const effectiveKey = `${battleTag || (selfOverride ? '__self__' : '')}|${params.gameMode}|${params.season ?? ''}`;
+  const effectiveKey = `${battleTag}|${params.gameMode}|${params.season ?? ''}`;
 
   let customerToken = '';
   if (customerTokenOverride !== null) {
@@ -2210,10 +2304,11 @@ async function queryPlayerStats(targetPage = 1, { append = false, silent = false
   if (statsState.loadingPlayer && silent) return;
 
   const paramsChanged = statsState.lastQueryKey && statsState.lastQueryKey !== effectiveKey;
+  const preservePages = (silent || refresh) && !paramsChanged && Boolean(statsState.profile);
   if (!append || paramsChanged) {
     if (paramsChanged) {
       resetStatsQueryData(true);
-    } else if (targetPage === 1 && !silent) {
+    } else if (targetPage === 1 && !preservePages) {
       resetStatsQueryData(false);
     }
     targetPage = 1;
@@ -2252,14 +2347,17 @@ async function queryPlayerStats(targetPage = 1, { append = false, silent = false
         gameMode: params.gameMode,
         season: params.season,
         page: targetPage,
+        refresh,
         self: Boolean(selfOverride)
       })
     });
 
     if (reqId !== statsState.playerReqSeq || !statsState.auth?.authorized) return;
 
+    const inputChanged = params.queryKey !== getCurrentStatsQueryParams().queryKey;
+    if (silent && inputChanged) return;
     statsState.battleTag = data.battleTag || battleTag;
-    if (statsState.battleTag) $('statsBattleTagInput').value = statsState.battleTag;
+    if (!inputChanged && statsState.battleTag) $('statsBattleTagInput').value = statsState.battleTag;
     setStatsGameMode(data.gameMode || params.gameMode);
     const resolvedSeason = data.season ?? params.season;
     statsState.season = resolvedSeason;
@@ -2276,32 +2374,38 @@ async function queryPlayerStats(targetPage = 1, { append = false, silent = false
       statsState.billboardLoaded = false;
     }
     statsState.customerToken = nextToken;
-    statsState.profile = data;
-    statsState.page = targetPage;
-    statsState.hasMore = Boolean(data.hasMore);
-    if (!append || (Array.isArray(data.heroStats) && data.heroStats.length > 0)) {
+    if (!append) {
+      statsState.profile = data;
       statsState.heroStats = Array.isArray(data.heroStats) ? data.heroStats : [];
     }
 
     const incoming = Array.isArray(data.matches) ? data.matches : [];
     if (append) {
-      const existingIds = new Set(statsState.matches.map(m => String(m.matchId)));
-      for (const m of incoming) {
-        if (!existingIds.has(String(m.matchId))) statsState.matches.push(m);
-      }
+      statsState.matches = mergeMatches(statsState.matches, incoming);
+    } else if (preservePages) {
+      // 刷新首页时保留已经加载的旧对局，重叠记录使用新数据。
+      statsState.matches = mergeMatches(incoming, statsState.matches);
     } else {
       statsState.matches = incoming;
+    }
+    if (!preservePages || statsState.page === 1) {
+      statsState.page = targetPage;
+      statsState.hasMore = Boolean(data.hasMore);
     }
 
     if (!silent && statsState.battleTag) {
       saveStatsHistory(statsState.battleTag);
     }
 
+    $('statsQueryNotice').classList.add('hidden');
     renderStatsResults();
-    $('statsFooterStatus').textContent = `最近更新：${new Date().toLocaleTimeString('zh-CN', { hour12: false })}${data.fromCache ? '（缓存）' : ''}`;
+    $('statsFooterStatus').textContent = data.fromCache
+      ? '本次读取缓存（有效期 5 分钟）'
+      : `最近查询：${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`;
   } catch (err) {
     if (reqId !== statsState.playerReqSeq) return;
     handleStatsRateLimitError(err);
+    if (silent && params.queryKey !== getCurrentStatsQueryParams().queryKey) return;
     $('statsQueryNotice').textContent = `查询失败：${err.message}`;
     $('statsQueryNotice').classList.remove('hidden');
     $('statsFooterStatus').textContent = `查询出错：${err.message}`;
@@ -2823,7 +2927,7 @@ function renderStatsMatchList() {
         const targetMode = switchEmptyBtn.dataset.nextMode === 'leisure' ? 'leisure' : 'sport';
         const wasSelf = Boolean(statsState.lastSelfMode);
         const prevToken = statsState.customerToken || '';
-        const prevTag = $('statsBattleTagInput').value.trim() || statsState.battleTag || '';
+        const prevTag = statsState.battleTag || '';
         setStatsGameMode(targetMode);
         resetStatsQueryData(true);
         if (statsState.auth?.authorized) {
@@ -3132,6 +3236,42 @@ async function toggleMatchDetail(matchId) {
   }
 }
 
+function resetStatsAccount(battleTag = '') {
+  stopStatsAutoRefresh(true);
+  stopStatsCooldownTimer();
+  statsState.authReqSeq++;
+  statsState.playerReqSeq++;
+  statsState.friendsReqSeq++;
+  statsState.reportReqSeq++;
+  statsState.billboardReqSeq++;
+  statsState.provinceReqSeq++;
+  statsState.auth = { authorized: false };
+  statsState.loadingPlayer = false;
+  statsState.loadingFriends = false;
+  statsState.loadingReport = false;
+  statsState.loadingBillboard = false;
+  statsState.loadingProvince = false;
+  statsState.friendsSearch = '';
+  resetStatsQueryData(true);
+
+  for (const id of ['btnStatsQuery', 'btnStatsQuerySelf', 'btnStatsLoadMore', 'btnStatsRefreshNow',
+    'btnStatsLoadFriends', 'btnStatsLoadReport', 'btnStatsLoadBillboard', 'btnStatsLoadProvince']) {
+    $(id).disabled = false;
+  }
+  for (const id of ['statsFriendsStatus', 'statsReportStatus', 'statsHeroBillboardStatus',
+    'statsProvinceRankStatus', 'statsFooterStatus', 'statsReportBody', 'statsHeroBillboardList',
+    'statsProvinceRankList', 'statsMatchList', 'statsHeroTableWrap']) {
+    $(id).replaceChildren();
+  }
+  $('statsFriendsSearch').value = '';
+  $('statsBattleTagInput').value = battleTag;
+  $('statsManRoleId').value = '';
+  $('statsManBattleTag').value = '';
+  $('statsManToken').value = '';
+  $('statsQueryNotice').classList.add('hidden');
+  renderStatsAuthUi();
+}
+
 async function loginDashenWebView() {
   const btn = $('btnStatsWebLogin');
   const orig = btn.textContent;
@@ -3140,32 +3280,7 @@ async function loginDashenWebView() {
   try {
     const res = await dashenApi('/api/dashen/auth-webview', { method: 'POST', body: '{}' });
     if (res?.authorized) {
-      statsState.playerReqSeq++;
-      statsState.friendsReqSeq++;
-      statsState.reportReqSeq++;
-      statsState.billboardReqSeq++;
-      statsState.provinceReqSeq++;
-      statsState.loadingPlayer = false;
-      statsState.loadingFriends = false;
-      statsState.loadingReport = false;
-      statsState.loadingBillboard = false;
-      statsState.loadingProvince = false;
-      statsState.profile = null;
-      statsState.customerToken = '';
-      statsState.battleTag = '';
-      statsState.friendsLoaded = false;
-      statsState.reportLoaded = false;
-      statsState.billboardLoaded = false;
-      statsState.billboardToken = '';
-      statsState.provinceLoaded = false;
-      statsState.friends = [];
-      statsState.friendsAwards = [];
-      statsState.reportData = null;
-      statsState.billboardData = null;
-      statsState.provinceData = null;
-      resetStatsQueryData(true);
-      if ($('statsFriendsStatus')) $('statsFriendsStatus').textContent = '';
-      if ($('statsBattleTagInput')) $('statsBattleTagInput').value = '';
+      resetStatsAccount();
     }
     showToast(res.message || (res.authorized ? '网易大神扫码授权成功' : '未完成扫码授权'));
     await refreshStatsAuthStatus();
@@ -3199,32 +3314,7 @@ async function saveDashenManual() {
     });
     $('statsManToken').value = '';
     $('statsManualBox').classList.add('hidden');
-    statsState.playerReqSeq++;
-    statsState.friendsReqSeq++;
-    statsState.reportReqSeq++;
-    statsState.billboardReqSeq++;
-    statsState.provinceReqSeq++;
-    statsState.loadingPlayer = false;
-    statsState.loadingFriends = false;
-    statsState.loadingReport = false;
-    statsState.loadingBillboard = false;
-    statsState.loadingProvince = false;
-    statsState.profile = null;
-    statsState.customerToken = '';
-    statsState.battleTag = '';
-    statsState.friendsLoaded = false;
-    statsState.reportLoaded = false;
-    statsState.billboardLoaded = false;
-    statsState.billboardToken = '';
-    statsState.provinceLoaded = false;
-    statsState.friends = [];
-    statsState.friendsAwards = [];
-    statsState.reportData = null;
-    statsState.billboardData = null;
-    statsState.provinceData = null;
-    resetStatsQueryData(true);
-    if ($('statsFriendsStatus')) $('statsFriendsStatus').textContent = '';
-    $('statsBattleTagInput').value = savedBattleTag;
+    resetStatsAccount(savedBattleTag);
     showToast('手动凭证已加密保存');
     await refreshStatsAuthStatus();
   } catch (err) {
@@ -3893,33 +3983,7 @@ async function clearDashenAuth() {
   if (!confirm('确定要退出并清除本地保存的网易大神授权凭证吗？')) return;
   try {
     await dashenApi('/api/dashen/auth-clear', { method: 'POST', body: '{}' });
-    stopStatsAutoRefresh(true);
-    statsState.auth = { authorized: false };
-    statsState.playerReqSeq++;
-    statsState.friendsReqSeq++;
-    statsState.reportReqSeq++;
-    statsState.billboardReqSeq++;
-    statsState.provinceReqSeq++;
-    statsState.loadingPlayer = false;
-    statsState.loadingFriends = false;
-    statsState.loadingReport = false;
-    statsState.loadingBillboard = false;
-    statsState.loadingProvince = false;
-    if ($('btnStatsQuery')) $('btnStatsQuery').disabled = false;
-    if ($('btnStatsQuerySelf')) $('btnStatsQuerySelf').disabled = false;
-    if ($('btnStatsLoadMore')) $('btnStatsLoadMore').disabled = false;
-    if ($('btnStatsRefreshNow')) $('btnStatsRefreshNow').disabled = false;
-    if ($('btnStatsLoadFriends')) $('btnStatsLoadFriends').disabled = false;
-    if ($('btnStatsLoadReport')) $('btnStatsLoadReport').disabled = false;
-    if ($('btnStatsLoadBillboard')) $('btnStatsLoadBillboard').disabled = false;
-    if ($('btnStatsLoadProvince')) $('btnStatsLoadProvince').disabled = false;
-    if ($('statsFriendsStatus')) $('statsFriendsStatus').textContent = '';
-    if ($('statsReportStatus')) $('statsReportStatus').textContent = '';
-    if ($('statsHeroBillboardStatus')) $('statsHeroBillboardStatus').textContent = '';
-    if ($('statsProvinceRankStatus')) $('statsProvinceRankStatus').textContent = '';
-    if ($('statsFooterStatus')) $('statsFooterStatus').textContent = '';
-    if ($('statsQueryNotice')) $('statsQueryNotice').classList.add('hidden');
-    resetStatsQueryData(true);
+    resetStatsAccount();
     await refreshStatsAuthStatus();
     showToast('已退出并清除网易大神授权');
   } catch (err) {
@@ -4056,20 +4120,12 @@ document.addEventListener('DOMContentLoaded', () => {
   };
   $('btnStatsClearCache').onclick = clearDashenCache;
   $('btnStatsRefreshNow').onclick = () => {
-    const wasSelf = Boolean(statsState.lastSelfMode);
-    const prevToken = statsState.customerToken || '';
-    const prevTag = $('statsBattleTagInput').value.trim() || statsState.battleTag || '';
-    resetStatsQueryData(false);
-    if (wasSelf && !prevTag) {
-      queryPlayerStats(1, { append: false, selfOverride: true, customerTokenOverride: '', battleTagOverride: '' });
-    } else {
-      queryPlayerStats(1, {
-        append: false,
-        selfOverride: wasSelf,
-        customerTokenOverride: prevToken || null,
-        battleTagOverride: prevTag || null
-      });
-    }
+    const samePlayer = $('statsBattleTagInput').value.trim() === statsState.battleTag;
+    queryPlayerStats(1, {
+      refresh: true,
+      selfOverride: samePlayer && statsState.lastSelfMode,
+      customerTokenOverride: samePlayer ? statsState.customerToken : ''
+    });
   };
   document.querySelectorAll('#statsEmptyQuickActions [data-quick-subtab]').forEach(btn => {
     btn.onclick = () => {
@@ -4228,7 +4284,11 @@ document.addEventListener('DOMContentLoaded', () => {
       resetStatsQueryData();
       queryPlayerStats(1);
     } else {
-      queryPlayerStats(statsState.page + 1, { append: true });
+      queryPlayerStats(statsState.page + 1, {
+        append: true,
+        selfOverride: statsState.lastSelfMode,
+        customerTokenOverride: statsState.customerToken
+      });
     }
   };
   $('btnMemoNew').onclick = () => startNewMemoForm();
@@ -4319,6 +4379,7 @@ document.addEventListener('DOMContentLoaded', () => {
   };
   $('btnAutoCut').onclick = async () => {
     if (!state.exportVideo) return;
+    const requestId = ++state.cutReqSeq;
     const btn = $('btnAutoCut');
     const origText = btn.textContent;
     btn.disabled = true;
@@ -4328,6 +4389,7 @@ document.addEventListener('DOMContentLoaded', () => {
         method: 'POST',
         body: JSON.stringify({ videoId: state.exportVideo.id })
       });
+      if (requestId !== state.cutReqSeq || state.exportActive) return;
       $('expIntroSec').value = cut.introEndSec;
       state.outroKeepSec = cut.outroKeepLogoTrimSec;
       state.outroFullSec = cut.outroFullTrimSec;
@@ -4338,10 +4400,12 @@ document.addEventListener('DOMContentLoaded', () => {
       }
       showToast(cut.message);
     } catch (err) {
-      showToast(`识别失败：${err.message}`);
+      if (requestId === state.cutReqSeq) showToast(`识别失败：${err.message}`);
     } finally {
-      btn.disabled = false;
-      btn.textContent = origText;
+      if (requestId === state.cutReqSeq) {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
     }
   };
   $('btnSaveTrimDefault').onclick = async () => {
@@ -4373,42 +4437,34 @@ document.addEventListener('DOMContentLoaded', () => {
   $('btnToggleBatch').onclick = () => {
     state.batchMode = !state.batchMode;
     if (!state.batchMode) state.selectedIds.clear();
-    renderBatchBar();
     renderGallery();
   };
   $('btnBatchSelectAll').onclick = () => {
-    getFilteredVideos().forEach(v => state.selectedIds.add(v.id));
+    for (const card of $('videoGrid').children) setCardSelected(card, true);
     renderBatchBar();
-    renderGallery();
   };
   $('btnBatchClear').onclick = () => {
     state.selectedIds.clear();
+    for (const card of $('videoGrid').children) setCardSelected(card, false);
     renderBatchBar();
-    renderGallery();
   };
   $('btnBatchTag').onclick = async () => {
-    const ids = [...state.selectedIds];
+    const ids = selectedVisibleVideos().map(v => v.id);
     const tag = $('batchTagInput').value.trim();
     if (!ids.length || !tag) { showToast('请先选择视频并输入标签'); return; }
-    await api('/api/videos/batch-tag', { method: 'POST', body: JSON.stringify({ ids, tag }) });
-    $('batchTagInput').value = '';
-    showToast(`已为 ${ids.length} 个视频添加标签 "${tag}"`);
-    await loadAll();
+    try {
+      await tagSelectedVideos(ids, tag);
+      $('batchTagInput').value = '';
+    } catch (err) {
+      showToast(err.message);
+    }
   };
   $('btnBatchExport').onclick = () => {
-    const ids = state.selectedIds;
-    const selected = getFilteredVideos().filter(v => ids.has(v.id));
+    const selected = selectedVisibleVideos();
     if (!selected.length) { showToast('请先选择要导出的视频'); return; }
     openExportModal(selected[0], null, selected);
   };
-  $('btnBatchDelete').onclick = async () => {
-    const ids = [...state.selectedIds];
-    if (!ids.length || !confirm(`确定将选中的 ${ids.length} 个视频移入回收站吗？`)) return;
-    await api('/api/videos/batch-delete', { method: 'POST', body: JSON.stringify({ ids }) });
-    state.selectedIds.clear();
-    showToast(`已将 ${ids.length} 个视频移入回收站`);
-    await loadAll();
-  };
+  $('btnBatchDelete').onclick = deleteSelectedVideos;
 
   $('btnClearCache').onclick = async () => {
     const res = await api('/api/cache/clear', { method: 'POST', body: '{}' });
@@ -4461,9 +4517,18 @@ document.addEventListener('DOMContentLoaded', () => {
     body: JSON.stringify({ path: state.status?.activeVideoPath || '' })
   });
   $('btnStartExport').onclick = startExport;
-  $('btnCancelExport').onclick = () => {
-    state.exportQueue = [];
-    if (state.exportJobId) api(`/api/export/cancel?jobId=${encodeURIComponent(state.exportJobId)}`, { method: 'POST' });
+  $('btnCancelExport').onclick = async () => {
+    const jobId = state.exportJobId;
+    if (!jobId) return;
+    state.exportCancelRequested = true;
+    $('btnCancelExport').disabled = true;
+    try {
+      await api(`/api/export/cancel?jobId=${encodeURIComponent(jobId)}`, { method: 'POST' });
+    } catch (err) {
+      if (state.exportJobId !== jobId) return;
+      $('btnCancelExport').disabled = false;
+      showToast(`取消当前任务失败：${err.message}`);
+    }
   };
   $('btnQuickExpCancel').onclick = async () => {
     if (!state.quickExportJobId) return;
@@ -4487,8 +4552,16 @@ document.addEventListener('DOMContentLoaded', () => {
   $('btnQuickExpClose').onclick = hideQuickExportToast;
   $('btnCopyExportedFile').onclick = async () => {
     if (!state.lastExportedPath) return;
-    await api('/api/files/copy-clipboard', { method: 'POST', body: JSON.stringify({ path: state.lastExportedPath }) });
-    showToast('已复制到剪贴板，可直接 Ctrl+V 发微信/QQ！');
+    try {
+      if (state.clipboardJobIds.length) {
+        await copyBatchToClipboard();
+      } else {
+        await api('/api/files/copy-clipboard', { method: 'POST', body: JSON.stringify({ path: state.lastExportedPath }) });
+      }
+      showToast('已复制到剪贴板，可直接 Ctrl+V 发微信/QQ！');
+    } catch (err) {
+      showToast(`复制失败：${err.message}`);
+    }
   };
   $('btnRevealExported').onclick = () => state.lastExportedPath && api('/api/files/reveal', {
     method: 'POST',

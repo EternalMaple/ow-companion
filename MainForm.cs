@@ -33,7 +33,7 @@ public sealed class MainForm : Form
             _ffmpeg,
             PickFolderOnUiThread,
             PickFileOnUiThread,
-            CopyFileToClipboardOnUiThread,
+            CopyFilesToClipboardOnUiThread,
             _dashenStore,
             _dashenClient,
             OpenDashenAuthOnUiThread);
@@ -119,11 +119,12 @@ public sealed class MainForm : Form
         return result;
     }
 
-    private void CopyFileToClipboardOnUiThread(string filePath)
+    private void CopyFilesToClipboardOnUiThread(string[] filePaths)
     {
         Invoke(() =>
         {
-            var files = new StringCollection { filePath };
+            var files = new StringCollection();
+            files.AddRange(filePaths);
             Clipboard.SetFileDropList(files);
         });
     }

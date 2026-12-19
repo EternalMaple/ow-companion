@@ -25,7 +25,7 @@ public sealed class LocalApiServer : IDisposable
     private readonly FfmpegService _ffmpeg;
     private readonly Func<string?, string?> _pickFolder;
     private readonly Func<string?, string?> _pickFile;
-    private readonly Action<string> _copyFileToClipboard;
+    private readonly Action<string[]> _copyFilesToClipboard;
     private readonly DashenCredentialStore _dashenStore;
     private readonly DashenStatsClient _dashenClient;
     private readonly bool _ownsDashenClient;
@@ -43,7 +43,7 @@ public sealed class LocalApiServer : IDisposable
         FfmpegService ffmpeg,
         Func<string?, string?> pickFolder,
         Func<string?, string?> pickFile,
-        Action<string> copyFileToClipboard,
+        Action<string[]> copyFilesToClipboard,
         DashenCredentialStore? dashenStore = null,
         DashenStatsClient? dashenClient = null,
         Func<DashenCredential?>? openDashenAuth = null)
@@ -53,7 +53,7 @@ public sealed class LocalApiServer : IDisposable
         _ffmpeg = ffmpeg;
         _pickFolder = pickFolder;
         _pickFile = pickFile;
-        _copyFileToClipboard = copyFileToClipboard;
+        _copyFilesToClipboard = copyFilesToClipboard;
         _dashenStore = dashenStore ?? new DashenCredentialStore();
         _ownsDashenClient = dashenClient == null;
         _dashenClient = dashenClient ?? new DashenStatsClient();
@@ -162,8 +162,9 @@ public sealed class LocalApiServer : IDisposable
             {
                 var settings = _store.GetSettings();
                 var ff = FfmpegService.ResolveFfmpegPath(settings.CustomFfmpegPath);
-                var status = _owConfig.GetStatus(settings, ff);
-                await WriteJsonAsync(res, 200, new StatusResponse
+                var includeVideos = string.Equals(req.QueryString["includeVideos"], "true", StringComparison.OrdinalIgnoreCase);
+                var status = _owConfig.GetStatus(settings, ff, scanVideos: !includeVideos);
+                var response = new StatusResponse
                 {
                     Status = status,
                     Settings = settings,
@@ -171,12 +172,22 @@ public sealed class LocalApiServer : IDisposable
                     Maps = HeroParser.AllMaps,
                     PresetTags = HeroParser.PresetTags,
                     Seasons = HeroParser.CnSeasons
-                }, ct);
+                };
+                if (includeVideos)
+                {
+                    // 视频库和顶部统计共用本次扫描，避免重复读取每个 MP4 的元数据。
+                    response.Videos = LoadVideos(status.ActiveVideoPath, out var filteredOutCount);
+                    response.FilteredOutCount = filteredOutCount;
+                    status.VideoCount = response.Videos.Count;
+                    status.TotalSizeBytes = response.Videos.Sum(video => video.SizeBytes);
+                }
+                await WriteJsonAsync(res, 200, response, ct);
                 break;
             }
             case ("GET", "/api/videos"):
             {
-                var videos = LoadVideos(out var filteredOutCount);
+                var activePath = _owConfig.GetActiveVideoPath(_store.GetSettings());
+                var videos = LoadVideos(activePath, out var filteredOutCount);
                 await WriteJsonAsync(res, 200, new { videos, filteredOutCount }, ct);
                 break;
             }
@@ -213,17 +224,29 @@ public sealed class LocalApiServer : IDisposable
                     await WriteJsonAsync(res, 400, new { error = "未选中任何视频" }, ct);
                     return;
                 }
+                var directory = _owConfig.GetActiveVideoPath(_store.GetSettings());
+                var ids = body.Ids.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
                 var deleted = 0;
-                foreach (var id in body.Ids)
+                foreach (var id in ids)
                 {
-                    var fullPath = ResolveSafeVideoPath(id);
-                    if (fullPath != null && File.Exists(fullPath))
+                    var fullPath = ResolveVideoPath(directory, id);
+                    if (fullPath == null || !File.Exists(fullPath)) continue;
+                    try
                     {
                         SendToRecycleBin(fullPath);
                         deleted++;
                     }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        // 单个文件被占用时继续处理其余文件。
+                    }
                 }
-                await WriteJsonAsync(res, 200, new { ok = true, deleted }, ct);
+                var failed = ids.Count - deleted;
+                await WriteJsonAsync(res, 200, new { ok = failed == 0, deleted, failed }, ct);
                 break;
             }
             case ("POST", "/api/videos/batch-tag"):
@@ -235,20 +258,11 @@ public sealed class LocalApiServer : IDisposable
                     await WriteJsonAsync(res, 400, new { error = "请选择视频并输入标签" }, ct);
                     return;
                 }
-                var updated = 0;
-                foreach (var id in body.Ids)
-                {
-                    var fullPath = ResolveSafeVideoPath(id);
-                    if (fullPath == null || !File.Exists(fullPath)) continue;
-                    var meta = _store.GetMetadata(id);
-                    if (!meta.Tags.Contains(tag, StringComparer.OrdinalIgnoreCase))
-                    {
-                        meta.Tags.Add(tag);
-                        _store.SaveMetadata(id, meta);
-                    }
-                    updated++;
-                }
-                await WriteJsonAsync(res, 200, new { ok = true, updated }, ct);
+                var directory = _owConfig.GetActiveVideoPath(_store.GetSettings());
+                var ids = body.Ids.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                var available = ids.Where(id => File.Exists(ResolveVideoPath(directory, id))).ToList();
+                var updated = _store.AddVideoTag(available, tag);
+                await WriteJsonAsync(res, 200, new { ok = true, updated, missing = ids.Count - available.Count }, ct);
                 break;
             }
             case ("GET", "/api/cache/info"):
@@ -357,13 +371,26 @@ public sealed class LocalApiServer : IDisposable
                     await WriteJsonAsync(res, 400, new { error = "找不到源视频文件" }, ct);
                     return;
                 }
+                if (body.TrimStartSec < 0 || body.TrimEndSec <= (body.TrimStartSec ?? 0) + 0.1)
+                {
+                    await WriteJsonAsync(res, 400, new { error = "请检查裁剪起止时间，片段须超过 0.1 秒" }, ct);
+                    return;
+                }
+                if (string.Equals(body.Mode, "target_size", StringComparison.OrdinalIgnoreCase) &&
+                    body.TargetSizeMb is < 1 or > 500)
+                {
+                    await WriteJsonAsync(res, 400, new { error = "目标体积应为 1 至 500 MB" }, ct);
+                    return;
+                }
                 var settings = _store.GetSettings();
                 var ff = FfmpegService.ResolveFfmpegPath(settings.CustomFfmpegPath);
                 var job = _ffmpeg.StartExportJob(
                     srcPath,
                     body,
                     ff,
-                    body.OutputToClipboard ? _copyFileToClipboard : null);
+                    body.OutputToClipboard && !body.DeferClipboard
+                        ? path => _copyFilesToClipboard([path])
+                        : null);
                 await WriteJsonAsync(res, 200, job, ct);
                 break;
             }
@@ -404,9 +431,34 @@ public sealed class LocalApiServer : IDisposable
                 await WriteJsonAsync(res, ok ? 200 : 404, new { ok }, ct);
                 break;
             }
+            case ("POST", "/api/export/copy-clipboard"):
+            {
+                var body = await ReadJsonAsync<ClipboardExportRequest>(req, ct);
+                if (body?.JobIds is not { Count: > 0 } ids)
+                {
+                    await WriteJsonAsync(res, 400, new { error = "请选择已完成的导出任务" }, ct);
+                    return;
+                }
+
+                // 全部文件可用后一次写入，避免后续文件覆盖前面的剪贴板内容。
+                var paths = new List<string>();
+                foreach (var id in ids.Distinct(StringComparer.Ordinal))
+                {
+                    var job = string.IsNullOrWhiteSpace(id) ? null : _ffmpeg.GetJobStatus(id);
+                    if (job is not { State: "completed", IsTempClipboardFile: true } || !File.Exists(job.OutputPath))
+                    {
+                        await WriteJsonAsync(res, 400, new { error = "有导出任务未完成或临时文件已失效，请重新导出" }, ct);
+                        return;
+                    }
+                    paths.Add(job.OutputPath);
+                }
+                _copyFilesToClipboard(paths.ToArray());
+                await WriteJsonAsync(res, 200, new { ok = true, count = paths.Count }, ct);
+                break;
+            }
             case ("POST", "/api/export/cleanup-temp"):
             {
-                var removed = FfmpegService.CleanupClipboardTempDir();
+                var removed = FfmpegService.CleanupClipboardTempDir(_ffmpeg.ClipboardTempDir);
                 await WriteJsonAsync(res, 200, new { ok = true, removed }, ct);
                 break;
             }
@@ -453,7 +505,7 @@ public sealed class LocalApiServer : IDisposable
                 var target = body != null && body.TryGetValue("path", out var p) ? p : string.Empty;
                 if (!string.IsNullOrWhiteSpace(target) && File.Exists(target))
                 {
-                    _copyFileToClipboard(target);
+                    _copyFilesToClipboard([target]);
                     await WriteJsonAsync(res, 200, new { ok = true }, ct);
                 }
                 else
@@ -590,16 +642,10 @@ public sealed class LocalApiServer : IDisposable
                 try
                 {
                     var overview = await _dashenClient.QueryPlayerOverviewAsync(cred, body, ct);
-                    if (!string.IsNullOrWhiteSpace(overview.BattleTag) &&
-                        (body.Self || (!string.IsNullOrWhiteSpace(cred.RoleId) && string.Equals(overview.BnetId, cred.RoleId, StringComparison.OrdinalIgnoreCase))))
-                        _dashenStore.UpdateSavedBattleTag(overview.BattleTag);
-                    if (!string.IsNullOrWhiteSpace(overview.CustomerToken) &&
-                        (body.Self ||
-                         (!string.IsNullOrWhiteSpace(cred.RoleId) && string.Equals(overview.BnetId, cred.RoleId, StringComparison.OrdinalIgnoreCase)) ||
-                         (!string.IsNullOrWhiteSpace(cred.SavedBattleTag) && string.Equals(overview.BattleTag, cred.SavedBattleTag, StringComparison.OrdinalIgnoreCase))))
-                    {
-                        _dashenStore.UpdateSelfCustomerToken(overview.CustomerToken);
-                    }
+                    var ownRole = !string.IsNullOrWhiteSpace(cred.RoleId) &&
+                        string.Equals(overview.BnetId, cred.RoleId, StringComparison.OrdinalIgnoreCase);
+                    if (ownRole || (body.Self && string.IsNullOrWhiteSpace(overview.BnetId)))
+                        _dashenStore.UpdateSelfProfile(cred, overview.BattleTag, overview.CustomerToken);
                     await WriteJsonAsync(res, 200, overview, ct);
                 }
                 catch (DashenApiException ex)
@@ -646,7 +692,7 @@ public sealed class LocalApiServer : IDisposable
                     var detail = await _dashenClient.QueryMatchDetailAsync(cred, customerToken, matchId, gameMode, ct);
                     var discoveredSelf = _dashenClient.TryGetCachedSelfCustomerToken(cred.RoleId);
                     if (!string.IsNullOrWhiteSpace(discoveredSelf))
-                        _dashenStore.UpdateSelfCustomerToken(discoveredSelf);
+                        _dashenStore.UpdateSelfProfile(cred, null, discoveredSelf);
                     await WriteJsonAsync(res, 200, detail, ct);
                 }
                 catch (DashenApiException ex)
@@ -730,11 +776,9 @@ public sealed class LocalApiServer : IDisposable
         }
     }
 
-    private List<VideoItem> LoadVideos(out int filteredOutCount)
+    private List<VideoItem> LoadVideos(string activePath, out int filteredOutCount)
     {
         filteredOutCount = 0;
-        var settings = _store.GetSettings();
-        var activePath = _owConfig.GetActiveVideoPath(settings);
         var list = new List<VideoItem>();
 
         if (!Directory.Exists(activePath)) return list;
@@ -778,6 +822,7 @@ public sealed class LocalApiServer : IDisposable
                 RawMapId = mp4Info?.MapId,
                 MetadataSource = metaSource,
                 Metadata = meta,
+                MediaVersion = Path.GetFileNameWithoutExtension(thumbPath),
                 HasThumb = File.Exists(thumbPath)
             });
         }
@@ -785,16 +830,21 @@ public sealed class LocalApiServer : IDisposable
         return list;
     }
 
-    private string? ResolveSafeVideoPath(string? videoId)
-    {
-        if (string.IsNullOrWhiteSpace(videoId)) return null;
-        var cleanName = Path.GetFileName(videoId);
-        if (!string.Equals(cleanName, videoId, StringComparison.Ordinal)) return null;
+    private string? ResolveSafeVideoPath(string? videoId) =>
+        ResolveVideoPath(_owConfig.GetActiveVideoPath(_store.GetSettings()), videoId);
 
-        var settings = _store.GetSettings();
-        var activePath = _owConfig.GetActiveVideoPath(settings);
-        if (string.IsNullOrWhiteSpace(activePath)) return null;
-        return Path.Combine(activePath, cleanName);
+    private static string? ResolveVideoPath(string activePath, string? videoId)
+    {
+        if (string.IsNullOrWhiteSpace(activePath) || string.IsNullOrWhiteSpace(videoId) ||
+            videoId != Path.GetFileName(videoId) || videoId.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            return null;
+
+        var extension = Path.GetExtension(videoId);
+        if (!extension.Equals(".mp4", StringComparison.OrdinalIgnoreCase) &&
+            !extension.Equals(".webm", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        return Path.Combine(activePath, videoId);
     }
 
     private static void SendToRecycleBin(string filePath)

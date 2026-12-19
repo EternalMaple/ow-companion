@@ -72,30 +72,22 @@ public sealed class DashenCredentialStore
         }
     }
 
-    public void UpdateSavedBattleTag(string battleTag)
+    public void UpdateSelfProfile(DashenCredential expected, string? battleTag, string? customerToken)
     {
-        if (string.IsNullOrWhiteSpace(battleTag)) return;
         lock (_lock)
         {
-            var existing = Load();
-            if (existing == null) return;
-            if (string.Equals(existing.SavedBattleTag, battleTag.Trim(), StringComparison.Ordinal)) return;
-            existing.SavedBattleTag = battleTag.Trim();
-            Save(existing);
-        }
-    }
+            // 查询期间可能已切换账号，旧请求只能更新发起查询时的登录凭证。
+            var current = Load();
+            if (current == null || current.RoleId != expected.RoleId || current.Token != expected.Token)
+                return;
 
-    public void UpdateSelfCustomerToken(string customerToken)
-    {
-        if (string.IsNullOrWhiteSpace(customerToken)) return;
-        var trimmed = customerToken.Trim();
-        lock (_lock)
-        {
-            var existing = Load();
-            if (existing == null) return;
-            if (string.Equals(existing.SelfCustomerToken, trimmed, StringComparison.Ordinal)) return;
-            existing.SelfCustomerToken = trimmed;
-            Save(existing);
+            var tag = string.IsNullOrWhiteSpace(battleTag) ? current.SavedBattleTag : battleTag.Trim();
+            var token = string.IsNullOrWhiteSpace(customerToken) ? current.SelfCustomerToken : customerToken.Trim();
+            if (current.SavedBattleTag == tag && current.SelfCustomerToken == token) return;
+
+            current.SavedBattleTag = tag;
+            current.SelfCustomerToken = token;
+            Save(current);
         }
     }
 
