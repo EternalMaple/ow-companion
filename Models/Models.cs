@@ -81,6 +81,17 @@ public sealed class StatusResponse
 
 public sealed record SeasonOption(string Id, string Label, string StartDate, string EndDate);
 
+public sealed record UpdateInfo(
+    string TagName,
+    string Version,
+    string Body,
+    string AssetName,
+    Uri DownloadUri,
+    string AssetDigest,
+    long AssetSize,
+    string CurrentVersion,
+    string Edition);
+
 public sealed class UpdateMetadataRequest
 {
     public string Id { get; set; } = string.Empty;

@@ -1,4 +1,6 @@
 using System.Collections.Specialized;
+using System.Diagnostics;
+using System.Globalization;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 using OwPotgManager.Models;
@@ -15,6 +17,8 @@ public sealed class MainForm : Form
     private readonly DashenCredentialStore _dashenStore = new();
     private readonly DashenStatsClient _dashenClient = new();
     private readonly LocalApiServer _server;
+    private readonly CancellationTokenSource _updateCts = new();
+    private bool _updatePromptShown;
 
     public MainForm()
     {
@@ -61,6 +65,7 @@ public sealed class MainForm : Form
             _webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
             _webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
             _webView.CoreWebView2.Navigate(_server.BaseUrl);
+            _ = CheckForUpdateAsync();
         }
         catch (Exception ex)
         {
@@ -75,10 +80,79 @@ public sealed class MainForm : Form
 
     private void OnFormClosing(object? sender, FormClosingEventArgs e)
     {
+        _updateCts.Cancel();
         _ffmpeg.CancelAll();
         FfmpegService.CleanupClipboardTempDir();
         _server.Dispose();
         _dashenClient.Dispose();
+        _updateCts.Dispose();
+    }
+
+    private async Task CheckForUpdateAsync()
+    {
+        UpdateInfo? update;
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(2), _updateCts.Token);
+            var service = new UpdateService();
+            update = await service.CheckLatestAsync(_updateCts.Token);
+            if (update == null || !IsHandleCreated || IsDisposed || _updatePromptShown)
+                return;
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception)
+        {
+            return;
+        }
+
+        try
+        {
+            _updatePromptShown = true;
+            using (var prompt = new UpdatePromptForm(update))
+            {
+                if (prompt.ShowDialog(this) != DialogResult.OK)
+                    return;
+            }
+
+            using var progressDialog = new UpdatePromptForm(update, downloading: true);
+            progressDialog.Show(this);
+            var service = new UpdateService();
+            var progress = new Progress<double>(value => progressDialog.SetProgress(value));
+            var downloadedPath = await service.DownloadAsync(update, progress, _updateCts.Token);
+            progressDialog.Close();
+            var currentPath = Environment.ProcessPath;
+            if (string.IsNullOrWhiteSpace(currentPath) || !File.Exists(currentPath))
+                throw new InvalidOperationException("无法定位当前程序文件。");
+
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = currentPath,
+                UseShellExecute = true,
+                WorkingDirectory = Path.GetDirectoryName(currentPath)
+            };
+            startInfo.ArgumentList.Add("--apply-update");
+            startInfo.ArgumentList.Add("--pid");
+            startInfo.ArgumentList.Add(Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
+            startInfo.ArgumentList.Add("--source");
+            startInfo.ArgumentList.Add(downloadedPath);
+            startInfo.ArgumentList.Add("--target");
+            startInfo.ArgumentList.Add(currentPath);
+            startInfo.ArgumentList.Add("--launch-target");
+            startInfo.ArgumentList.Add(currentPath);
+            Process.Start(startInfo);
+            Close();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            if (!_updateCts.IsCancellationRequested && !IsDisposed)
+                MessageBox.Show(this, $"更新失败：{ex.Message}", "更新失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
     }
 
     private string? PickFolderOnUiThread(string? initialDir)
@@ -140,4 +214,5 @@ public sealed class MainForm : Form
         });
         return result;
     }
+
 }

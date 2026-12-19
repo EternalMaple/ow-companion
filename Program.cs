@@ -1,4 +1,5 @@
 using System.Net.Http.Json;
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using OwPotgManager.Models;
@@ -11,6 +12,11 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args.Contains("--apply-update", StringComparer.OrdinalIgnoreCase))
+        {
+            return ApplyUpdate(args);
+        }
+
         if (args.Contains("--smoke-test", StringComparer.OrdinalIgnoreCase))
         {
             return RunSmokeTest();
@@ -33,6 +39,101 @@ internal static class Program
         ApplicationConfiguration.Initialize();
         Application.Run(new MainForm());
         return 0;
+    }
+
+    private static int ApplyUpdate(string[] args)
+    {
+        try
+        {
+            var pid = ParseRequiredInt(args, "--pid");
+            var source = ParseAbsolutePath(args, "--source");
+            var target = ParseAbsolutePath(args, "--target");
+            var launchTarget = ParseAbsolutePath(args, "--launch-target");
+
+            if (!File.Exists(source) ||
+                !source.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+                !target.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(target, launchTarget, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(source, target, StringComparison.OrdinalIgnoreCase))
+            {
+                return 2;
+            }
+
+            WaitForProcessExit(pid, TimeSpan.FromSeconds(60));
+            ReplaceExecutable(source, target);
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = launchTarget,
+                UseShellExecute = true,
+                WorkingDirectory = Path.GetDirectoryName(launchTarget)
+            });
+            return 0;
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or InvalidOperationException or TimeoutException)
+        {
+            Console.Error.WriteLine($"UPDATE_FAILED: {ex.Message}");
+            return 1;
+        }
+    }
+
+    private static int ParseRequiredInt(string[] args, string name)
+    {
+        var value = ParseRequiredValue(args, name);
+        return int.TryParse(value, out var result) && result > 0
+            ? result
+            : throw new ArgumentException($"Invalid {name}.");
+    }
+
+    private static string ParseAbsolutePath(string[] args, string name)
+    {
+        var value = ParseRequiredValue(args, name);
+        if (!Path.IsPathFullyQualified(value))
+            throw new ArgumentException($"{name} must be an absolute path.");
+        return Path.GetFullPath(value);
+    }
+
+    private static string ParseRequiredValue(string[] args, string name)
+    {
+        var index = Array.FindIndex(args, arg => string.Equals(arg, name, StringComparison.OrdinalIgnoreCase));
+        if (index < 0 || index + 1 >= args.Length || string.IsNullOrWhiteSpace(args[index + 1]))
+            throw new ArgumentException($"Missing {name}.");
+        return args[index + 1];
+    }
+
+    private static void WaitForProcessExit(int pid, TimeSpan timeout)
+    {
+        if (pid == Environment.ProcessId) throw new InvalidOperationException("Updater cannot wait for itself.");
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            if (!process.WaitForExit((int)timeout.TotalMilliseconds))
+                throw new TimeoutException("Timed out waiting for the previous process.");
+        }
+        catch (ArgumentException)
+        {
+            // The previous process already exited.
+        }
+    }
+
+    internal static void ReplaceExecutable(string source, string target)
+    {
+        var backup = target + ".bak";
+        var hadTarget = File.Exists(target);
+        try
+        {
+            if (hadTarget) File.Move(target, backup, overwrite: true);
+            File.Move(source, target);
+        }
+        catch
+        {
+            if (File.Exists(target)) File.Delete(target);
+            if (hadTarget && File.Exists(backup)) File.Move(backup, target, overwrite: true);
+            throw;
+        }
+        finally
+        {
+            if (File.Exists(backup)) File.Delete(backup);
+        }
     }
 
     private static void CheckMigrationSafety(string tempRoot)
@@ -1024,6 +1125,18 @@ internal static class Program
             var cleanupTempBody = cleanupTempResp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
             if (!cleanupTempBody.Contains("\"ok\":true", StringComparison.Ordinal))
                 throw new InvalidOperationException($"POST /api/export/cleanup-temp unexpected: {cleanupTempBody}");
+
+            var updateTestDir = Path.Combine(tempRoot, "update-test");
+            Directory.CreateDirectory(updateTestDir);
+            var updateSource = Path.Combine(updateTestDir, "download.exe");
+            var updateTarget = Path.Combine(updateTestDir, "installed.exe");
+            File.WriteAllText(updateSource, "new-version");
+            File.WriteAllText(updateTarget, "old-version");
+            ReplaceExecutable(updateSource, updateTarget);
+            if (File.Exists(updateSource) ||
+                File.ReadAllText(updateTarget) != "new-version" ||
+                File.Exists(updateTarget + ".bak"))
+                throw new InvalidOperationException("Updater replacement smoke test failed.");
 
             Console.WriteLine("SMOKE_TEST_PASSED");
             return 0;

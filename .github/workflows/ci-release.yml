@@ -62,6 +62,9 @@ jobs:
             Get-Content $out
             if ($p.ExitCode -ne 0) { throw "Smoke test failed for $bin" }
           }
+          Get-ChildItem .\dist\OWCompanion-*.exe |
+            ForEach-Object { $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(); "$hash *$($_.Name)" } |
+            Set-Content .\dist\SHA256SUMS.txt -Encoding utf8NoBOM
 
       - name: Upload GitHub Release assets
         if: startsWith(github.ref, 'refs/tags/v')
@@ -70,4 +73,5 @@ jobs:
           files: |
             dist/OWCompanion-Lite.exe
             dist/OWCompanion-Full.exe
+            dist/SHA256SUMS.txt
           generate_release_notes: true

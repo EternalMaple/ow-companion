@@ -112,6 +112,10 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 ## 开源协议与致谢
 
+### 内置版本更新
+
+程序启动后会在后台检查 GitHub Release。发现新版本后，程序按当前 Lite 或 Full 版本下载对应文件，校验 SHA-256，替换程序并自动重启。更新文件临时保存在用户数据目录，网络、权限或校验失败时保留当前版本。
+
 - 本项目源代码遵循 [MIT License](LICENSE) 开源。
 - **第三方组件**：`OWCompanion-Full.exe` 打包时会自动下载并内嵌来自 [Gyan.dev](https://www.gyan.dev/ffmpeg/builds/) / [BtbN](https://github.com/BtbN/FFmpeg-Builds) 的 FFmpeg 静态构建（遵循 GPL v3 协议）；本代码仓库不包含 FFmpeg 二进制文件。
 - 网易大神接口结构与英雄/地图 GUID 映射表研究参考了 [shjkea/owassistant](https://github.com/shjkea/owassistant) 与 [AddOneSecondL/Overstats](https://github.com/AddOneSecondL/Overstats)。
