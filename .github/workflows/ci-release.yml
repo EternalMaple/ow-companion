@@ -1,0 +1,73 @@
+name: Build, Smoke Test & Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Frontend syntax & DOM ID check
+        shell: pwsh
+        run: |
+          node --check wwwroot/app.js
+          if ($LASTEXITCODE -ne 0) { throw "node --check failed" }
+          $js = Get-Content wwwroot/app.js -Raw
+          $html = Get-Content wwwroot/index.html -Raw
+          $htmlIds = [regex]::Matches($html, '\sid="([^"]+)"') | ForEach-Object { $_.Groups[1].Value }
+          $dups = $htmlIds | Group-Object | Where-Object { $_.Count -gt 1 }
+          if ($dups) { throw ("Duplicate HTML IDs: " + ($dups.Name -join ', ')) }
+          $jsIds = [regex]::Matches($js, '(?:document\.getElementById|\$\()\s*[''"]([^''"]+)[''"]\)?') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique
+          $missing = $jsIds | Where-Object { $_ -notin $htmlIds -and $js -notmatch ('id="' + [regex]::Escape($_) + '"') -and $js -notmatch ('id=''' + [regex]::Escape($_) + '''') }
+          if ($missing) { throw ("Missing DOM IDs: " + ($missing -join ', ')) }
+
+      - name: Build Release & run smoke test
+        shell: pwsh
+        run: |
+          dotnet build OwPotgManager.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw "dotnet build failed" }
+          $p = Start-Process -FilePath '.\bin\Release\net8.0-windows\OwPotgManager.exe' -ArgumentList '--smoke-test' -Wait -PassThru -NoNewWindow -RedirectStandardOutput "$env:TEMP\smoke.txt"
+          Get-Content "$env:TEMP\smoke.txt"
+          if ($p.ExitCode -ne 0) { throw "Smoke test failed with exit code $($p.ExitCode)" }
+
+      - name: Package Lite & Full single-file binaries (on tag or manual)
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File .\build.ps1
+          foreach ($bin in @('.\dist\OWCompanion-Lite.exe', '.\dist\OWCompanion-Full.exe')) {
+            $out = "$env:TEMP\smoke_$(Split-Path $bin -Leaf).txt"
+            $p = Start-Process -FilePath $bin -ArgumentList '--smoke-test' -Wait -PassThru -NoNewWindow -RedirectStandardOutput $out
+            Get-Content $out
+            if ($p.ExitCode -ne 0) { throw "Smoke test failed for $bin" }
+          }
+
+      - name: Upload GitHub Release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/OWCompanion-Lite.exe
+            dist/OWCompanion-Full.exe
+          generate_release_notes: true

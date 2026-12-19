@@ -1,0 +1,17 @@
+# Auto detect text files and normalize to LF in repo
+* text=auto eol=lf
+
+# Windows scripts & project files keep CRLF on checkout
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary files
+*.exe binary
+*.dll binary
+*.gz binary
+*.zip binary
+*.png binary
+*.jpg binary
+*.ico binary
+*.mp4 binary

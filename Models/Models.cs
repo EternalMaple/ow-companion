@@ -1,0 +1,695 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace OwPotgManager.Models;
+
+public sealed class AppSettings
+{
+    public string CustomVideoDir { get; set; } = string.Empty;
+    public string CustomFfmpegPath { get; set; } = string.Empty;
+    public string DefaultExportDir { get; set; } = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+    public string NamingTemplate { get; set; } = "{hero}_{date}_{alias}";
+    public bool DefaultTrimIntro { get; set; } = false;
+    public double DefaultIntroSec { get; set; } = 5.2;
+    public bool DefaultTrimOutro { get; set; } = true;
+    public string DefaultOutroMode { get; set; } = "keep_logo"; // keep_logo | full
+    public double DefaultOutroKeepLogoSec { get; set; } = 4.5;
+    public double DefaultOutroFullSec { get; set; } = 7.4;
+}
+
+public sealed class VideoMetadata
+{
+    public string Alias { get; set; } = string.Empty;
+    public string Hero { get; set; } = string.Empty;
+    public string Map { get; set; } = string.Empty;
+    public List<string> Tags { get; set; } = new();
+    public bool Favorite { get; set; }
+    public string Notes { get; set; } = string.Empty;
+}
+
+public sealed class VideoItem
+{
+    public string Id { get; set; } = string.Empty;
+    public string FileName { get; set; } = string.Empty;
+    public string FullPath { get; set; } = string.Empty;
+    public long SizeBytes { get; set; }
+    public DateTime LastModified { get; set; }
+    public string DetectedHero { get; set; } = string.Empty;
+    public string DetectedMap { get; set; } = string.Empty;
+    public string DetectedDate { get; set; } = string.Empty;
+    public string DetectedHighlightType { get; set; } = string.Empty;
+    public DateTime CapturedAt { get; set; }
+    public string SeasonId { get; set; } = string.Empty;
+    public string SeasonLabel { get; set; } = string.Empty;
+    public int? RawHeroId { get; set; }
+    public int? RawMapId { get; set; }
+    public string MetadataSource { get; set; } = string.Empty;
+    public VideoMetadata Metadata { get; set; } = new();
+    public bool HasThumb { get; set; }
+}
+
+public sealed class OverwatchStatus
+{
+    public string DocumentsPath { get; set; } = string.Empty;
+    public string SettingsIniPath { get; set; } = string.Empty;
+    public bool SettingsIniExists { get; set; }
+    public string DefaultVideoPath { get; set; } = string.Empty;
+    public string IniVideoPath { get; set; } = string.Empty;
+    public string ActiveVideoPath { get; set; } = string.Empty;
+    public bool VideoPathExists { get; set; }
+    public int VideoCount { get; set; }
+    public long TotalSizeBytes { get; set; }
+    public bool IsGameRunning { get; set; }
+    public bool FfmpegAvailable { get; set; }
+    public string FfmpegPath { get; set; } = string.Empty;
+    public string FfmpegSource { get; set; } = "none";
+}
+
+public sealed class StatusResponse
+{
+    public OverwatchStatus Status { get; set; } = new();
+    public AppSettings Settings { get; set; } = new();
+    public IReadOnlyList<string> Heroes { get; set; } = Array.Empty<string>();
+    public IReadOnlyList<string> Maps { get; set; } = Array.Empty<string>();
+    public IReadOnlyList<string> PresetTags { get; set; } = Array.Empty<string>();
+    public IReadOnlyList<SeasonOption> Seasons { get; set; } = Array.Empty<SeasonOption>();
+}
+
+public sealed record SeasonOption(string Id, string Label, string StartDate, string EndDate);
+
+public sealed class UpdateMetadataRequest
+{
+    public string Id { get; set; } = string.Empty;
+    public VideoMetadata Metadata { get; set; } = new();
+}
+
+public sealed class MigrateRequest
+{
+    public string TargetDir { get; set; } = string.Empty;
+    public bool DeleteSource { get; set; }
+    public bool ForceWhileRunning { get; set; }
+}
+
+public sealed class MigrateResult
+{
+    public bool Success { get; set; }
+    public string Message { get; set; } = string.Empty;
+    public string SourceDir { get; set; } = string.Empty;
+    public string TargetDir { get; set; } = string.Empty;
+    public string BackupIniPath { get; set; } = string.Empty;
+    public int CopiedCount { get; set; }
+    public int SkippedCount { get; set; }
+    public int DeletedCount { get; set; }
+}
+
+public sealed class ExportRequest
+{
+    public string VideoId { get; set; } = string.Empty;
+    public string Mode { get; set; } = "target_size"; // copy | wechat | bilibili | gif | target_size | custom
+    public bool OutputToClipboard { get; set; } = true;
+    public string OutputDir { get; set; } = string.Empty;
+    public string OutputName { get; set; } = string.Empty;
+    public bool Overwrite { get; set; }
+    public string CustomResolution { get; set; } = "1080"; // orig | 1080 | 720 | 540
+    public string CustomFps { get; set; } = "60"; // orig | 60 | 30
+    public int CustomCrf { get; set; } = 23;
+    public double? TargetSizeMb { get; set; }
+    public bool Vertical9x16 { get; set; }
+    public string VerticalStyle { get; set; } = "blur_bg"; // blur_bg | center_crop
+    public bool BlurTopAuthor { get; set; }
+    public bool BlurBottomBattleTag { get; set; }
+    public string GifQuality { get; set; } = "balanced"; // fast | balanced | hd
+    public double? TrimStartSec { get; set; }
+    public double? TrimEndSec { get; set; }
+    public double? TrimOutroSec { get; set; }
+}
+
+public sealed class ExportJobStatus
+{
+    public string JobId { get; set; } = string.Empty;
+    public string State { get; set; } = "running"; // running | completed | failed | cancelled
+    public double ProgressPercent { get; set; }
+    public string Message { get; set; } = string.Empty;
+    public string OutputPath { get; set; } = string.Empty;
+    public long SourceSizeBytes { get; set; }
+    public long OutputSizeBytes { get; set; }
+    public bool CopiedToClipboard { get; set; }
+    public bool IsTempClipboardFile { get; set; }
+}
+
+public sealed class BatchDeleteRequest
+{
+    public List<string> Ids { get; set; } = new();
+}
+
+public sealed class BatchTagRequest
+{
+    public List<string> Ids { get; set; } = new();
+    public string Tag { get; set; } = string.Empty;
+}
+
+public sealed class CacheInfoResponse
+{
+    public int ThumbCount { get; set; }
+    public long ThumbSizeBytes { get; set; }
+}
+
+public sealed class MovieExportConfig
+{
+    public string IniPath { get; set; } = string.Empty;
+    public bool IniExists { get; set; }
+    public bool IsGameRunning { get; set; }
+    public string VideoPath { get; set; } = string.Empty;
+    public string Height { get; set; } = string.Empty;
+    public string Fps { get; set; } = string.Empty;
+    public string Quality { get; set; } = string.Empty;
+    public string SuperSample { get; set; } = string.Empty;
+    public string Type { get; set; } = string.Empty;
+    public string UseHardware { get; set; } = string.Empty;
+}
+
+public sealed class SaveMovieExportResult
+{
+    public bool Success { get; set; }
+    public string Message { get; set; } = string.Empty;
+    public string BackupIniPath { get; set; } = string.Empty;
+    public MovieExportConfig Config { get; set; } = new();
+}
+
+public sealed class HeroControlEntry
+{
+    public string Hero { get; set; } = string.Empty;
+    public double? Sensitivity { get; set; }
+    public double? ScopedSensitivity { get; set; }
+    public string CrosshairNote { get; set; } = string.Empty;
+    public string KeybindNote { get; set; } = string.Empty;
+}
+
+public sealed class AccountControlMemo
+{
+    public string Id { get; set; } = string.Empty;
+    public string AccountName { get; set; } = string.Empty;
+    public string BattleTag { get; set; } = string.Empty;
+    public int MouseDpi { get; set; } = 800;
+    public double GlobalSensitivity { get; set; } = 4.0;
+    public double? ScopedSensitivity { get; set; }
+    public string CrosshairType { get; set; } = "十字准星";
+    public string CrosshairColor { get; set; } = "绿色";
+    public string CrosshairThickness { get; set; } = "1";
+    public string CrosshairLength { get; set; } = "6";
+    public string CrosshairGap { get; set; } = "4";
+    public string CrosshairOpacity { get; set; } = "80";
+    public string CrosshairDotSize { get; set; } = "2";
+    public string GeneralNotes { get; set; } = string.Empty;
+    public List<HeroControlEntry> HeroOverrides { get; set; } = new();
+    public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+}
+
+public sealed class ImportControlMemosRequest
+{
+    public List<AccountControlMemo> Memos { get; set; } = new();
+}
+
+public sealed class AutoCutRequest
+{
+    public string VideoId { get; set; } = string.Empty;
+}
+
+public sealed class AutoCutResult
+{
+    public double DurationSec { get; set; }
+    public double IntroEndSec { get; set; }
+    public double OutroStartSec { get; set; }
+    public double OutroLogoEndSec { get; set; }
+    public double OutroKeepLogoTrimSec { get; set; }
+    public double OutroFullTrimSec { get; set; }
+    public bool DetectedIntro { get; set; }
+    public bool DetectedOutro { get; set; }
+    public string Message { get; set; } = string.Empty;
+}
+
+internal sealed class FlexibleStringConverter : JsonConverter<string>
+{
+    public override string Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+        reader.TokenType switch
+        {
+            JsonTokenType.String => reader.GetString() ?? string.Empty,
+            JsonTokenType.Number => reader.TryGetInt64(out var l)
+                ? l.ToString(CultureInfo.InvariantCulture)
+                : reader.GetDouble().ToString(CultureInfo.InvariantCulture),
+            JsonTokenType.True => "true",
+            JsonTokenType.False => "false",
+            JsonTokenType.Null => string.Empty,
+            _ => throw new JsonException()
+        };
+
+    public override void Write(Utf8JsonWriter writer, string value, JsonSerializerOptions options) =>
+        writer.WriteStringValue(value ?? string.Empty);
+}
+
+internal sealed class FlexibleNullableIntConverter : JsonConverter<int>
+{
+    public override int Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out var n)) return n;
+        if (reader.TokenType == JsonTokenType.String)
+        {
+            var s = reader.GetString()?.Trim();
+            if (string.IsNullOrEmpty(s)) return 0;
+            if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)) return parsed;
+        }
+        return 0;
+    }
+
+    public override void Write(Utf8JsonWriter writer, int value, JsonSerializerOptions options) =>
+        writer.WriteNumberValue(value);
+}
+
+public sealed class DashenCredential
+{
+    public string RoleId { get; set; } = string.Empty;
+    public string Token { get; set; } = string.Empty;
+    public int Dts { get; set; } = 2026;
+    public int Server { get; set; } = 1;
+    public string SavedBattleTag { get; set; } = string.Empty;
+    public string SelfCustomerToken { get; set; } = string.Empty;
+    public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+}
+
+public sealed class DashenAuthStatusResponse
+{
+    public bool Authorized { get; set; }
+    public string RoleId { get; set; } = string.Empty;
+    public int Server { get; set; } = 1;
+    public int Dts { get; set; } = 2026;
+    public string SavedBattleTag { get; set; } = string.Empty;
+    public bool HasSelfCustomerToken { get; set; }
+    public bool Blocked403 { get; set; }
+    public int CooldownRemainingSec { get; set; }
+}
+
+public sealed class DashenManualAuthRequest
+{
+    public string RoleId { get; set; } = string.Empty;
+    public string Token { get; set; } = string.Empty;
+    [JsonConverter(typeof(FlexibleNullableIntConverter))]
+    public int Dts { get; set; } = 2026;
+    [JsonConverter(typeof(FlexibleNullableIntConverter))]
+    public int Server { get; set; } = 1;
+    public string SavedBattleTag { get; set; } = string.Empty;
+}
+
+public sealed class DashenPlayerRequest
+{
+    public string BattleTag { get; set; } = string.Empty;
+    public string CustomerToken { get; set; } = string.Empty;
+    public string GameMode { get; set; } = "sport"; // sport | leisure
+    [JsonConverter(typeof(FlexibleStringConverter))]
+    public string Season { get; set; } = string.Empty;
+    public int Page { get; set; } = 1;
+    public bool Self { get; set; }
+}
+
+public sealed class DashenRoleRankDto
+{
+    public string RoleKey { get; set; } = string.Empty; // tank | damage | support | open
+    public string RoleName { get; set; } = string.Empty;
+    public string CurrentRank { get; set; } = "未定级";
+    public string PeakRank { get; set; } = "无";
+    public bool IsRanked { get; set; }
+    public int Games { get; set; }
+    public int Wins { get; set; }
+    public int Losses { get; set; }
+    public double WinRate { get; set; }
+    public double Kda { get; set; }
+    public int MaxWinStreak { get; set; }
+    public int CoreCount { get; set; }
+}
+
+public sealed class DashenSeasonSummaryDto
+{
+    public string QueueSource { get; set; } = string.Empty;
+    public int MatchSum { get; set; }
+    public int WinSum { get; set; }
+    public int LossSum { get; set; }
+    public double WinRate { get; set; }
+    public double AveKill { get; set; }
+    public double AveAssist { get; set; }
+    public double AveDeath { get; set; }
+    public double AveHeroDamage { get; set; }
+    public double AveCure { get; set; }
+    public double AveResistDamage { get; set; }
+    public double AveFinalHit { get; set; }
+    public double ServerKill { get; set; }
+    public double ServerDeath { get; set; }
+    public double ServerDamage { get; set; }
+    public double ServerCure { get; set; }
+    public double ServerResistDamage { get; set; }
+    public int MaxKill { get; set; }
+    public long MaxDamage { get; set; }
+    public long MaxCure { get; set; }
+    public long MaxResistDamage { get; set; }
+}
+
+public sealed class DashenRecentFormDto
+{
+    public string RoleName { get; set; } = string.Empty;
+    public double WinRate { get; set; }
+    public double AveKill { get; set; }
+    public double AveAssist { get; set; }
+    public double AveDamage { get; set; }
+    public double AveCure { get; set; }
+    public double AveResistDamage { get; set; }
+}
+
+public sealed class DashenFrequentHeroDto
+{
+    public string HeroGuid { get; set; } = string.Empty;
+    public string HeroName { get; set; } = string.Empty;
+    public string RoleName { get; set; } = string.Empty;
+}
+
+public sealed class DashenProvinceRankDto
+{
+    public string Province { get; set; } = string.Empty;
+    public string AreaName { get; set; } = string.Empty;
+    public string HeroName { get; set; } = string.Empty;
+    public int RankNum { get; set; }
+    public int Score { get; set; }
+    public string Title { get; set; } = string.Empty;
+}
+
+public sealed class DashenHeroSwapDto
+{
+    public string HeroName { get; set; } = string.Empty;
+    public int UseTimeSec { get; set; }
+    public double UseTimeRate { get; set; }
+}
+
+public sealed class DashenPerkDto
+{
+    public string Guid { get; set; } = string.Empty;
+    public int Level { get; set; }
+    public string Name { get; set; } = string.Empty;
+}
+
+public sealed class DashenHeroStatDto
+{
+    public string QueueType { get; set; } = "all";
+    public string HeroName { get; set; } = string.Empty;
+    public string RoleName { get; set; } = string.Empty;
+    public string IconUrl { get; set; } = string.Empty;
+    public int HeroLevel { get; set; }
+    public string HeroRankText { get; set; } = string.Empty;
+    public int Games { get; set; }
+    public int Wins { get; set; }
+    public double WinRate { get; set; }
+    public int PlayTimeSec { get; set; }
+    public int Kills { get; set; }
+    public int Assists { get; set; }
+    public int Deaths { get; set; }
+    public long HeroDamage { get; set; }
+    public long Healing { get; set; }
+    public long ResistDamage { get; set; }
+    public double AveKills { get; set; }
+    public double AveAssists { get; set; }
+    public double AveDeaths { get; set; }
+    public double AveHeroDamage { get; set; }
+    public double AveHealing { get; set; }
+    public double AveResistDamage { get; set; }
+    public double Per10Kills { get; set; }
+    public double Per10Assists { get; set; }
+    public double Per10Deaths { get; set; }
+    public double Per10HeroDamage { get; set; }
+    public double Per10Healing { get; set; }
+    public double Per10ResistDamage { get; set; }
+}
+
+public sealed class DashenMatchSummaryDto
+{
+    public string MatchId { get; set; } = string.Empty;
+    public string Result { get; set; } = "unknown"; // win | loss | draw | unknown
+    public string ResultText { get; set; } = "未知";
+    public string GameMode { get; set; } = "sport";
+    public string GameModeZh { get; set; } = "竞技比赛";
+    public string InstanceTypeZh { get; set; } = string.Empty;
+    public string MapName { get; set; } = string.Empty;
+    public string MapModeZh { get; set; } = string.Empty;
+    public string HeroName { get; set; } = string.Empty;
+    public string HeroIcon { get; set; } = string.Empty;
+    public string RoleName { get; set; } = string.Empty;
+    public string RankText { get; set; } = string.Empty;
+    public int TeamScore { get; set; }
+    public int OpponentScore { get; set; }
+    public int Kills { get; set; }
+    public int Deaths { get; set; }
+    public int Assists { get; set; }
+    public int FinalHits { get; set; }
+    public int HeroDamage { get; set; }
+    public int Healing { get; set; }
+    public int ResistDamage { get; set; }
+    public int DamageTaken { get; set; }
+    public int HealingTaken { get; set; }
+    public long BeginTs { get; set; }
+    public int DurationSec { get; set; }
+    public bool KillMax { get; set; }
+    public bool HeroDamageMax { get; set; }
+    public bool CureMax { get; set; }
+    public bool ResistDamageMax { get; set; }
+}
+
+public sealed class DashenPlayerOverview
+{
+    public string BattleTag { get; set; } = string.Empty;
+    public string BnetId { get; set; } = string.Empty;
+    public string CustomerToken { get; set; } = string.Empty;
+    public string IconUrl { get; set; } = string.Empty;
+    public string Title { get; set; } = string.Empty;
+    public string Level { get; set; } = string.Empty;
+    public string GameTimeText { get; set; } = string.Empty;
+    public string Season { get; set; } = string.Empty;
+    public string GameMode { get; set; } = "sport";
+    public bool HasMore { get; set; }
+    public bool FromCache { get; set; }
+    public string Notice { get; set; } = string.Empty;
+    public DashenSeasonSummaryDto? Summary { get; set; }
+    public DashenRecentFormDto? RecentForm { get; set; }
+    public List<DashenFrequentHeroDto> FrequentHeroes { get; set; } = new();
+    public List<DashenProvinceRankDto> ProvinceRanks { get; set; } = new();
+    public Dictionary<string, int> SocialStats { get; set; } = new();
+    public List<DashenRoleRankDto> RoleRanks { get; set; } = new();
+    public List<DashenHeroStatDto> HeroStats { get; set; } = new();
+    public List<DashenMatchSummaryDto> Matches { get; set; } = new();
+}
+
+public sealed class DashenMatchPlayerDto
+{
+    public string BattleTag { get; set; } = string.Empty;
+    public string BnetId { get; set; } = string.Empty;
+    public string CustomerToken { get; set; } = string.Empty;
+    public string Team { get; set; } = string.Empty; // ally | enemy
+    public string HeroName { get; set; } = string.Empty;
+    public string HeroIcon { get; set; } = string.Empty;
+    public string RoleName { get; set; } = string.Empty;
+    public string RankText { get; set; } = "未定级";
+    public bool IsRanked { get; set; }
+    public int Kills { get; set; }
+    public int Deaths { get; set; }
+    public int Assists { get; set; }
+    public int FinalHits { get; set; }
+    public int HeroDamage { get; set; }
+    public int Healing { get; set; }
+    public int ResistDamage { get; set; }
+    public int DamageTaken { get; set; }
+    public int HealingTaken { get; set; }
+    public int ObjectiveTimeSec { get; set; }
+    public bool IsSelf { get; set; }
+    public List<DashenPerkDto> Perks { get; set; } = new();
+    public List<string> FriendBnetIds { get; set; } = new();
+    public int PartyGroup { get; set; }
+}
+
+public sealed class DashenMatchDetailResponse
+{
+    public string MatchId { get; set; } = string.Empty;
+    public string MapName { get; set; } = string.Empty;
+    public string GameMode { get; set; } = "sport";
+    public string GameModeZh { get; set; } = "竞技比赛";
+    public string ResultText { get; set; } = string.Empty;
+    public int TeamScore { get; set; }
+    public int OpponentScore { get; set; }
+    public string RankRangeText { get; set; } = string.Empty;
+    public long BeginTs { get; set; }
+    public int DurationSec { get; set; }
+    public bool FromCache { get; set; }
+    public List<string> TeamBanHeroes { get; set; } = new();
+    public List<string> EnemyBanHeroes { get; set; } = new();
+    public List<DashenHeroSwapDto> SelfHeroSwaps { get; set; } = new();
+    public List<DashenMatchPlayerDto> Allies { get; set; } = new();
+    public List<DashenMatchPlayerDto> Enemies { get; set; } = new();
+}
+
+public sealed class DashenFriendDto
+{
+    public string BattleTag { get; set; } = string.Empty;
+    public string BnetId { get; set; } = string.Empty;
+    public string CustomerToken { get; set; } = string.Empty;
+    public string IconUrl { get; set; } = string.Empty;
+    public string Title { get; set; } = string.Empty;
+    public int MatchCount { get; set; }
+    public int WinCount { get; set; }
+    public double WinRate { get; set; }
+    public int PlayTimeSec { get; set; }
+    public int MaxWinningStreak { get; set; }
+}
+
+public sealed class DashenFriendsResponse
+{
+    public int Season { get; set; }
+    public string Mode { get; set; } = "SportPreset";
+    public string SortKey { get; set; } = "match_cnt";
+    public bool FromCache { get; set; }
+    public List<DashenFriendDto> Friends { get; set; } = new();
+    public List<DashenFriendAwardDto> Awards { get; set; } = new();
+}
+
+public sealed class DashenFriendAwardDto
+{
+    public string AwardKey { get; set; } = string.Empty;
+    public string AwardTitle { get; set; } = string.Empty;
+    public string BattleTag { get; set; } = string.Empty;
+    public string BnetId { get; set; } = string.Empty;
+    public string CustomerToken { get; set; } = string.Empty;
+    public string IconUrl { get; set; } = string.Empty;
+    public string ValueText { get; set; } = string.Empty;
+}
+
+public sealed class DashenShareDailyDto
+{
+    public string Date { get; set; } = string.Empty;
+    public int Wins { get; set; }
+    public int Losses { get; set; }
+    public int Draws { get; set; }
+    public int Total { get; set; }
+    public double WinRate { get; set; }
+}
+
+public sealed class DashenShareHeroTopDto
+{
+    public string HeroName { get; set; } = string.Empty;
+    public string HeroIcon { get; set; } = string.Empty;
+    public string RoleName { get; set; } = string.Empty;
+    public int Games { get; set; }
+    public int Wins { get; set; }
+    public double WinRate { get; set; }
+    public double AveKills { get; set; }
+    public double AveDeaths { get; set; }
+    public double AveDamage { get; set; }
+    public double AveHealing { get; set; }
+}
+
+public sealed class DashenSharePartnerDto
+{
+    public string BattleTag { get; set; } = string.Empty;
+    public string BnetId { get; set; } = string.Empty;
+    public string CustomerToken { get; set; } = string.Empty;
+    public string IconUrl { get; set; } = string.Empty;
+    public int Games { get; set; }
+    public int Wins { get; set; }
+    public int Losses { get; set; }
+    public double WinRate { get; set; }
+}
+
+public sealed class DashenShareTeamSizeDto
+{
+    public string SizeLabel { get; set; } = string.Empty;
+    public int Size { get; set; }
+    public int Games { get; set; }
+    public int Wins { get; set; }
+    public double WinRate { get; set; }
+}
+
+public sealed class DashenShareRatingDistDto
+{
+    public string Label { get; set; } = string.Empty;
+    public int Count { get; set; }
+    public double Rate { get; set; }
+}
+
+public sealed class DashenShareReportResponse
+{
+    public string GameMode { get; set; } = "sport";
+    public string RoleType { get; set; } = "preset";
+    public string TimeType { get; set; } = "sevenDays";
+    public string DateRange { get; set; } = string.Empty;
+    public string BattleTag { get; set; } = string.Empty;
+    public string IconUrl { get; set; } = string.Empty;
+    public int TotalGames { get; set; }
+    public int Wins { get; set; }
+    public int Losses { get; set; }
+    public double WinRate { get; set; }
+    public double AveKills { get; set; }
+    public double AveDeaths { get; set; }
+    public double AveAssists { get; set; }
+    public double AveDamage { get; set; }
+    public double AveHealing { get; set; }
+    public double AveResistDamage { get; set; }
+    public bool FromCache { get; set; }
+    public string Notice { get; set; } = string.Empty;
+    public List<DashenShareDailyDto> Daily { get; set; } = new();
+    public List<DashenShareHeroTopDto> HeroTop3 { get; set; } = new();
+    public List<DashenSharePartnerDto> BestPartners { get; set; } = new();
+    public List<DashenSharePartnerDto> WorstPartners { get; set; } = new();
+    public List<DashenShareTeamSizeDto> TeamSizes { get; set; } = new();
+    public List<DashenShareRatingDistDto> RatingDist { get; set; } = new();
+}
+
+public sealed class DashenHeroBillboardItemDto
+{
+    public string HeroGuid { get; set; } = string.Empty;
+    public string HeroName { get; set; } = string.Empty;
+    public string HeroIcon { get; set; } = string.Empty;
+    public string RoleName { get; set; } = string.Empty;
+    public int RankNum { get; set; }
+    public int Score { get; set; }
+    public string RankTitle { get; set; } = string.Empty;
+    public string AreaName { get; set; } = string.Empty;
+    public double WinRate { get; set; }
+    public int Games { get; set; }
+    public string UpdatedAtText { get; set; } = string.Empty;
+}
+
+public sealed class DashenHeroBillboardResponse
+{
+    public string CustomerToken { get; set; } = string.Empty;
+    public bool FromCache { get; set; }
+    public string Notice { get; set; } = string.Empty;
+    public List<DashenHeroBillboardItemDto> Items { get; set; } = new();
+}
+
+public sealed class DashenProvinceRankEntryDto
+{
+    public int RankNum { get; set; }
+    public string BattleTag { get; set; } = string.Empty;
+    public string BnetId { get; set; } = string.Empty;
+    public string CustomerToken { get; set; } = string.Empty;
+    public string IconUrl { get; set; } = string.Empty;
+    public string HeroName { get; set; } = string.Empty;
+    public string HeroIcon { get; set; } = string.Empty;
+    public int Score { get; set; }
+    public string AreaName { get; set; } = string.Empty;
+    public string RankText { get; set; } = string.Empty;
+    public double WinRate { get; set; }
+    public int Games { get; set; }
+}
+
+public sealed class DashenProvinceRankResponse
+{
+    public string Province { get; set; } = string.Empty;
+    public string RoleType { get; set; } = "preset";
+    public bool FromCache { get; set; }
+    public string Notice { get; set; } = string.Empty;
+    public DashenProvinceRankEntryDto? SelfEntry { get; set; }
+    public List<DashenProvinceRankEntryDto> Entries { get; set; } = new();
+}

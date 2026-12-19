@@ -1,0 +1,113 @@
+# 守望先锋小助手 (OWCompanion)
+
+![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D4?style=flat-square)
+![Runtime](https://img.shields.io/badge/.NET-8.0%20Desktop-512BD4?style=flat-square)
+![License](https://img.shields.io/badge/License-MIT-2EA043?style=flat-square)
+
+一款面向 Windows 玩家的轻量级《守望先锋》桌面辅助工具，基于 **.NET 8 WinForms + WebView2 + 本地 HTTP API + FFmpeg** 构建，将 **全场最佳（POTG）本地视频管理** 与 **网易大神国服战绩查询** 整合在同一个极简窗口中。
+
+> **安全与合规声明**：本项目严格遵守暴雪娱乐安全规范——**绝不读取或注入游戏进程内存、不 Hook 渲染管线、不修改任何游戏二进制文件**。仅读写用户文档目录下的本地录屏与 `Settings_v0.ini`，并通过用户本人扫码授权的网易大神官方接口查询国服战绩。
+>
+> **开发说明**：本项目代码、界面与文档主要由 **大语言模型（LLM）** 在人工需求设计与实测验证下辅助完成。
+
+---
+
+## 核心特性
+
+### 🎬 全场最佳管理（POTG）
+- **无感目录迁移，释放 C 盘**：自动定位 `Documents\Overwatch\Settings\Settings_v0.ini`，检测游戏运行状态防覆写，备份配置后一键迁移视频并同步修改 `[MovieExport.1] VideoPath`，游戏内照常读取。
+- **元数据解析与智能筛选**：自动解析暴雪 MP4 内嵌 `WM/EncodingSettings` 元数据及文件名中的英雄、地图与录制时间，自动过滤目录中非守望先锋的视频；支持按英雄、地图、国服赛季、收藏与时间排序筛选。
+- **应用内卡片右键菜单**：右键任意视频卡片即可快速播放标注、**一键压制到剪贴板（1080p60 · 24 MB）**、复制原视频、在资源管理器中定位、收藏或移入回收站（多选模式同步支持批量打标签/批量删除）。
+- **剪贴板优先的一键压制与裁剪**：
+  - 默认预设：**目标体积封顶（1080p 60fps · 默认 24 MB）**，内置微信/QQ、Discord、极小体积、B站 1080p60、无损改名复制、轻量 GIF 与自定义参数。
+  - **默认输出到剪贴板**：压制产物写入专用临时目录并自动写入 Windows 剪贴板，直接 `Ctrl+V` 发到微信/QQ，**关闭小助手后自动清理临时文件**；也可随时切换为保存到指定目录。
+  - **高光剪辑增强**：自动黑帧/转场切点探测、分两级裁剪片头特写与片尾 Logo、一键 9:16 竖屏构图（模糊背景/居中裁切）以及左上/左下 HUD 隐私打码。
+- **游戏内 `[MovieExport.1]` 画质调优 & 账号键位/准星备忘录**。
+
+### 📊 国服战绩查询（网易大神 · 快速游戏 & 竞技比赛）
+- **扫码鉴权与本地加密**：内置 WebView2 网易大神扫码登录，支持多角色切换；凭证使用 Windows DPAPI 加密存储于 `%LocalAppData%\OwPotgManager\dashen-auth.dat`。
+- **生涯概览与五维雷达**：展示竞技职责段位（含 KDA、最高连胜、核心局数）、纯内联 SVG 五维雷达图对比国服均值、单局峰值记录、近期状态与常用英雄。
+- **最近对局与 10 人明细**：支持本地胜负/职责/英雄筛选及单项全场最高徽章，展开查看 10 人完整数据、威能（Perks）、组队连坐标识、双方禁选与换人记录；点击任意同局玩家可直接跳转查询。
+- **多维度扩展面板**：
+  - **赛季英雄数据**：支持预设职责 / 开放职责 / 6v6 队列切换与场均 / 每 10 分钟 / 累计维度切换。
+  - **战报与拍档**：近 7 日/今日战报、每日胜负平堆叠柱状图、Top 3 英雄、可点击跳转的「黄金拍档 / 毒奶拍档」与开黑人数胜率。
+  - **好友荣誉榜与英雄/省榜**：国服好友 4 项荣誉卡与多维排序搜索、玩家英雄榜及全国/分省榜单。
+
+---
+
+## 下载与版本选择
+
+前往右侧 **Releases** 页面下载对应版本，均为绿色单文件 `.exe`，双击即可运行（无需安装）：
+
+| 版本 | 体积 | 内置 FFmpeg | 适用人群 |
+| :--- | :---: | :---: | :--- |
+| **`OWCompanion-Lite.exe`** | ~2 MB | 否 | 仅需查战绩 / 无损改名复制，或本机已安装 `ffmpeg.exe` 的用户 |
+| **`OWCompanion-Full.exe`** | ~41 MB | 是（GZip 内嵌） | 开箱即用，直接体验压制、精准控体积、9:16 竖屏、打码与轻量 GIF |
+
+### 运行前提
+- **操作系统**：Windows 10 / 11 (x64)
+- **WebView2 Runtime**：Windows 11 默认自带（Win10 缺失时可从微软官网安装 Evergreen Runtime）
+- **.NET 8 Desktop Runtime**：若本机尚未安装，首次启动时会自动弹窗引导前往微软官网下载安装
+
+---
+
+## 本地构建与测试
+
+开发环境要求：**.NET 8 SDK**、**Windows PowerShell**、**Node.js**（用于前端静态语法校验）。
+
+```powershell
+# 1. 前端语法校验
+node --check wwwroot\app.js
+
+# 2. 编译 Release 并运行离线冒烟测试（预期输出 SMOKE_TEST_PASSED）
+dotnet build OwPotgManager.csproj -c Release
+$p = Start-Process -FilePath '.\bin\Release\net8.0-windows\OwPotgManager.exe' `
+    -ArgumentList '--smoke-test' -Wait -PassThru -NoNewWindow `
+    -RedirectStandardOutput "$env:TEMP\ow_smoke.txt"
+Get-Content "$env:TEMP\ow_smoke.txt"
+
+# 3. 打包单文件 Lite + Full 版本（输出至 dist\）
+powershell -ExecutionPolicy Bypass -File .\build.ps1
+```
+
+---
+
+## 项目结构
+
+```text
+├── MainForm.cs                    # WinForms 主窗体与 WebView2 宿主
+├── Program.cs                     # 应用入口与 --smoke-test 离线测试套件
+├── OwPotgManager.csproj           # .NET 8 项目配置（内嵌 wwwroot 与数据表）
+├── build.ps1                      # Lite / Full 双版本单文件发布脚本
+├── Models/Models.cs               # POTG、配置、备忘录与战绩 DTO 定义
+├── Services/
+│   ├── OverwatchConfigService.cs  # Settings_v0.ini 读写与目录无感迁移
+│   ├── OverwatchMp4MetadataParser.cs # 暴雪 MP4 元数据二进制解析
+│   ├── FfmpegService.cs           # 转码压制、自动切点、缩略图与临时剪贴板清理
+│   ├── DashenAuthForm.cs          # 网易大神 WebView2 扫码登录与签名桥接
+│   ├── DashenCredentialStore.cs   # Windows DPAPI 本地加密凭证存取
+│   ├── DashenStatsClient.cs       # 国服战绩客户端、缓存与 403/429 频控保护
+│   └── LocalApiServer.cs          # 本地 HttpListener API 与静态资源托管
+├── Data/dashen_catalog.json       # 国服英雄 / 地图 / 模式 GUID 映射表
+└── wwwroot/                       # 零构建依赖的原生 HTML / CSS / JS 前端
+```
+
+---
+
+## 常见问题
+
+- **本地数据保存在哪里？**
+  - 所有配置、标注、缩略图缓存、加密后的网易大神凭证与剪贴板临时目录均位于 `%LocalAppData%\OwPotgManager\`，不污染程序所在目录。
+- **为什么移动视频目录后游戏里还能看到全场最佳？**
+  - 迁移时会同步更新 `Documents\Overwatch\Settings\Settings_v0.ini` 中的 `VideoPath`，且不会修改原视频文件名。
+- **剪贴板导出会一直占用磁盘空间吗？**
+  - 不会。剪贴板导出的临时文件存放在 `%LocalAppData%\OwPotgManager\clipboard-temp\`，关闭小助手或下次启动时会自动清理。
+
+---
+
+## 开源协议与致谢
+
+- 本项目源代码遵循 [MIT License](LICENSE) 开源。
+- **第三方组件**：`OWCompanion-Full.exe` 打包时会自动下载并内嵌来自 [Gyan.dev](https://www.gyan.dev/ffmpeg/builds/) / [BtbN](https://github.com/BtbN/FFmpeg-Builds) 的 FFmpeg 静态构建（遵循 GPL v3 协议）；本代码仓库不包含 FFmpeg 二进制文件。
+- 网易大神接口结构与英雄/地图 GUID 映射表研究参考了 [shjkea/owassistant](https://github.com/shjkea/owassistant) 与 [AddOneSecondL/Overstats](https://github.com/AddOneSecondL/Overstats)。
+- 《守望先锋》（Overwatch）为暴雪娱乐（Blizzard Entertainment）注册商标，本项目为非官方粉丝开源工具，与暴雪娱乐及网易无任何官方关联。

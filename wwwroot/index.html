@@ -1,0 +1,1026 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>守望先锋小助手</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">OW</div>
+      <div>
+        <h1>守望先锋小助手</h1>
+        <div class="sub-row">
+          <button class="dir-link" id="dirInfo" title="点击打开当前视频目录">正在读取目录...</button>
+          <button class="chip hidden" id="btnRestoreGameDir" title="恢复跟随 Settings_v0.ini">恢复游戏目录</button>
+        </div>
+      </div>
+    </div>
+    <nav class="module-switcher" id="moduleSwitcher" aria-label="主功能切换">
+      <button type="button" class="module-tab active" data-module="potg">🎬 全场最佳管理</button>
+      <button type="button" class="module-tab" data-module="stats">📊 国服战绩查询</button>
+    </nav>
+    <div class="topbar-badges">
+      <span class="pill" id="gameStatusPill">检测游戏状态中...</span>
+      <span class="pill" id="ffmpegPill">FFmpeg 检测中...</span>
+    </div>
+    <div class="topbar-actions">
+      <button class="btn" id="btnQuickSwitchDir">切换目录</button>
+      <button class="btn" id="btnOpenIniModal" title="修改《守望先锋》游戏内部保存亮眼表现/回放时的原生画质预设（Settings_v0.ini），非本工具压制参数">游戏录像预设</button>
+      <button class="btn" id="btnOpenMemoModal">账号备忘</button>
+      <button class="btn" id="btnOpenLinksModal">国服工具箱</button>
+      <button class="btn btn-accent" id="btnOpenMigrate">无感迁移</button>
+      <button class="btn" id="btnOpenSettings">设置</button>
+      <button class="btn" id="btnRefresh">刷新</button>
+    </div>
+  </header>
+
+  <main id="potgWorkspace" class="workspace-pane">
+
+  <section class="toolbar">
+    <input type="text" id="searchInput" class="input search-input" placeholder="搜索自定义标题、原文件名、备注、标签..." />
+    <select id="heroFilter" class="select">
+      <option value="">全部英雄</option>
+    </select>
+    <select id="mapFilter" class="select">
+      <option value="">全部地图</option>
+    </select>
+    <select id="seasonFilter" class="select">
+      <option value="">全部国服赛季</option>
+    </select>
+    <select id="timeRangeFilter" class="select">
+      <option value="">全部时间</option>
+      <option value="today">今天</option>
+      <option value="7d">近 7 天</option>
+      <option value="30d">近 30 天</option>
+      <option value="90d">近 90 天</option>
+      <option value="year">今年</option>
+      <option value="custom">自定义日期...</option>
+    </select>
+    <div id="customDateWrap" class="date-range-wrap hidden">
+      <input type="date" id="dateFrom" class="input input-sm" title="开始日期" />
+      <span class="unit-text">~</span>
+      <input type="date" id="dateTo" class="input input-sm" title="结束日期" />
+    </div>
+    <select id="sortSelect" class="select">
+      <option value="newest">最新录制优先</option>
+      <option value="oldest">最早录制优先</option>
+      <option value="largest">文件体积从大到小</option>
+      <option value="hero">按英雄排序</option>
+    </select>
+    <label class="fav-toggle">
+      <input type="checkbox" id="favOnly" />
+      <span>仅看收藏</span>
+    </label>
+    <button class="btn btn-sm" id="btnToggleBatch">批量管理</button>
+    <div class="stats-text" id="statsText">0 个视频</div>
+  </section>
+
+  <section class="hero-stats-bar hidden" id="heroStatsBar"></section>
+  <section class="tag-bar" id="tagFilterBar"></section>
+
+  <section class="batch-bar hidden" id="batchBar">
+    <span id="batchCountText">已选 0 个</span>
+    <button class="btn btn-sm" id="btnBatchSelectAll">全选当前</button>
+    <button class="btn btn-sm" id="btnBatchClear">取消选择</button>
+    <div class="input-group batch-tag-group">
+      <input type="text" id="batchTagInput" class="input input-sm" placeholder="输入标签..." />
+      <button class="btn btn-sm" id="btnBatchTag">批量打标签</button>
+    </div>
+    <button class="btn btn-sm btn-accent" id="btnBatchExport">批量压制/导出</button>
+    <button class="btn btn-sm btn-danger" id="btnBatchDelete">移入回收站</button>
+  </section>
+
+  <section class="gallery-wrap">
+    <div id="emptyState" class="empty-state hidden">
+      <div class="empty-title">当前目录暂无全场最佳视频 (.mp4)</div>
+      <div class="empty-desc" id="emptyPathHint"></div>
+      <div class="empty-actions">
+        <button class="btn btn-accent" id="btnEmptyMigrate">去设置 / 迁移视频目录</button>
+        <button class="btn" id="btnOpenDir">打开当前目录</button>
+      </div>
+    </div>
+    <div id="videoGrid" class="video-grid"></div>
+  </section>
+  </main>
+
+  <!-- Overwatch CN Real-Time Stats Workspace (NetEase Dashen) -->
+  <main id="statsWorkspace" class="workspace-pane hidden">
+    <div class="stats-workspace-inner">
+      <!-- Auth + Search Strip -->
+      <section class="stats-control-strip">
+        <div class="stats-auth-box">
+          <div class="stats-auth-top">
+            <div class="stats-auth-left">
+              <span class="pill" id="statsAuthPill">检测授权中...</span>
+              <div class="stats-auth-info">
+                <div id="statsAuthSummary">正在检查网易大神授权状态...</div>
+                <div class="stats-auth-tip">仅需在弹出窗口登录 <code>ds.163.com</code> 扫码即可自动同步战绩凭证，无需手动寻找战绩页面。</div>
+              </div>
+            </div>
+            <div class="stats-auth-actions">
+              <button type="button" class="btn btn-sm btn-accent" id="btnStatsWebLogin" title="打开网易大神 ds.163.com 扫码登录，完成后自动同步凭证，无需手动进入战绩页面">网易大神扫码登录</button>
+              <button type="button" class="btn btn-sm" id="btnStatsToggleManual">手动填凭证</button>
+              <button type="button" class="btn btn-sm btn-danger hidden" id="btnStatsLogout">退出/清除授权</button>
+            </div>
+          </div>
+
+          <div id="statsRateLimitBanner" class="stats-warn-banner hidden"></div>
+
+          <!-- Collapsible Manual Credential Drawer -->
+          <div id="statsManualBox" class="stats-manual-box hidden">
+            <div class="stats-manual-grid">
+              <div class="form-row">
+                <label for="statsManRoleId">RoleId *</label>
+                <input type="text" id="statsManRoleId" class="input input-sm" placeholder="网易大神 RoleId" />
+              </div>
+              <div class="form-row">
+                <label for="statsManToken">Token *</label>
+                <input type="password" id="statsManToken" class="input input-sm" placeholder="登录 Token" />
+              </div>
+              <div class="form-row">
+                <label for="statsManDts">Dts</label>
+                <input type="text" id="statsManDts" class="input input-sm" value="2026" placeholder="2026" />
+              </div>
+              <div class="form-row">
+                <label for="statsManServer">Server</label>
+                <input type="text" id="statsManServer" class="input input-sm" value="1" placeholder="1" />
+              </div>
+              <div class="form-row">
+                <label for="statsManBattleTag">默认 BattleTag（可选）</label>
+                <input type="text" id="statsManBattleTag" class="input input-sm" placeholder="Player#12345" />
+              </div>
+              <div class="form-row stats-manual-save-col">
+                <label>&nbsp;</label>
+                <button type="button" class="btn btn-sm btn-accent" id="btnStatsSaveManual">保存凭证</button>
+              </div>
+            </div>
+            <div class="hint-text" style="margin-top:6px;">凭证通过 Windows DPAPI 本地加密存储，仅用于直连网易大神国服战绩接口。</div>
+          </div>
+        </div>
+
+        <!-- Search + Mode/Season Filter Bar -->
+        <div class="stats-query-bar">
+          <div class="stats-q-field stats-q-tag">
+            <label for="statsBattleTagInput">战网 BattleTag</label>
+            <div class="input-group">
+              <input type="text" id="statsBattleTagInput" class="input" placeholder="输入 Player#12345（回车直接查询）" />
+              <button type="button" class="btn btn-accent" id="btnStatsQuery">查询战绩</button>
+              <button type="button" class="btn" id="btnStatsQuerySelf" title="使用当前授权绑定的账号 BattleTag 快速查询">查询当前登录账号</button>
+            </div>
+          </div>
+
+          <div class="stats-q-field">
+            <label>游戏模式</label>
+            <div class="stats-mode-toggle" id="statsModeToggle" role="group" aria-label="游戏模式切换">
+              <button type="button" class="mode-seg-btn active" data-mode="sport">竞技比赛</button>
+              <button type="button" class="mode-seg-btn" data-mode="leisure">快速游戏</button>
+            </div>
+          </div>
+
+          <div class="stats-q-field stats-q-season">
+            <label for="statsSeasonSelect">国服赛季</label>
+            <select id="statsSeasonSelect" class="select">
+              <option value="">当前赛季（自动）</option>
+            </select>
+          </div>
+
+          <div class="stats-q-actions">
+            <label class="fav-toggle stats-auto-refresh-label" title="每 15 秒自动刷新当前战绩；切换离开战绩页、隐藏窗口或触发 403/429 频控时自动暂停">
+              <input type="checkbox" id="statsAutoRefreshChk" />
+              <span>每 15s 自动刷新战绩</span>
+            </label>
+            <button type="button" class="btn btn-sm" id="btnStatsClearCache" title="清空本地战绩内存与磁盘缓存">清空战绩缓存</button>
+            <span id="statsFooterStatus" class="hint-text"></span>
+          </div>
+        </div>
+
+        <!-- Recent Query History Chips -->
+        <div id="statsHistoryBar" class="stats-history-bar hidden"></div>
+      </section>
+
+      <!-- Friends Quick-Select Collapsible Panel -->
+      <section id="statsFriendsSection" class="stats-friends-section hidden">
+        <div class="stats-friends-header">
+          <div class="stats-friends-title-wrap">
+            <span class="stats-friends-title">国服好友战绩（直连免搜索）</span>
+            <span id="statsFriendsCount" class="subtab-count">0</span>
+            <span id="statsFriendsStatus" class="hint-text"></span>
+          </div>
+          <div class="stats-friends-actions">
+            <select id="statsFriendsSort" class="select select-sm" aria-label="好友排序">
+              <option value="match_cnt">对局数</option>
+              <option value="win_ratio">胜率</option>
+              <option value="match_time">时长</option>
+              <option value="max_winning_streak">最高连胜</option>
+            </select>
+            <input type="text" id="statsFriendsSearch" class="input input-sm" placeholder="筛选好友..." />
+            <button type="button" class="btn btn-sm" id="btnStatsLoadFriends">加载/刷新好友</button>
+            <button type="button" class="btn btn-sm" id="btnStatsToggleFriends">收起</button>
+          </div>
+        </div>
+        <div id="statsFriendsBody" class="stats-friends-body">
+          <div id="statsFriendsAwards" class="stats-friends-awards hidden"></div>
+          <div id="statsFriendsGrid" class="stats-friends-grid"></div>
+        </div>
+      </section>
+
+      <!-- Error / Notice Banner -->
+      <div id="statsQueryNotice" class="result-box err hidden"></div>
+
+      <!-- Empty Placeholder -->
+      <div id="statsEmptyPlaceholder" class="empty-state stats-empty-state">
+        <div class="empty-title">守望先锋小助手 · 国服实时战绩工作台</div>
+        <div class="empty-desc">支持输入任意国服 BattleTag 查询竞技比赛与快速游戏生涯、职责段位、赛季英雄数据及逐局 10 人明细面板（点击对局内任意玩家可无缝跳转查询）。</div>
+        <div id="statsEmptyQuickActions" class="empty-actions hidden">
+          <button type="button" class="btn btn-sm btn-accent" data-quick-subtab="report">查看战报与拍档</button>
+          <button type="button" class="btn btn-sm" data-quick-subtab="billboard">查看英雄榜与省榜</button>
+        </div>
+      </div>
+
+      <div id="statsOverviewNotice" class="result-box info hidden"></div>
+
+      <!-- Player Banner Card -->
+      <section id="statsProfileSection" class="stats-profile-section hidden">
+        <div class="stats-profile-card">
+          <div class="stats-avatar-wrap">
+            <img id="statsPlayerAvatar" class="stats-avatar hidden" alt="玩家头像" />
+            <div id="statsPlayerAvatarFallback" class="stats-avatar-fallback">OW</div>
+          </div>
+          <div class="stats-profile-main">
+            <div class="stats-profile-head">
+              <span id="statsPlayerTag" class="stats-player-tag">-</span>
+              <span id="statsPlayerTitle" class="tag-pill type hidden"></span>
+              <span id="statsPlayerLevel" class="tag-pill season hidden"></span>
+              <span id="statsPlayerGameTime" class="tag-pill hidden"></span>
+              <span id="statsModeSeasonBadge" class="tag-pill map"></span>
+              <span id="statsCacheBadge" class="web-tool-badge hidden">本地缓存</span>
+            </div>
+            <div id="statsRecentSummaryStrip" class="stats-recent-strip"></div>
+          </div>
+          <div class="stats-profile-actions">
+            <button type="button" class="btn btn-sm btn-accent" id="btnStatsRefreshNow">立即刷新</button>
+          </div>
+        </div>
+
+        <!-- Competitive Role Ranks Row (4 Equal Cards) -->
+        <div id="statsRoleRanksWrap" class="stats-role-wrap">
+          <div id="statsRoleModeNote" class="hint-text hidden">快速游戏不计入竞技段位，以下为当前/对应赛季竞技职责段位参考：</div>
+          <div id="statsRoleRanksGrid" class="stats-role-grid"></div>
+        </div>
+
+        <!-- Overview Insights Grid: Benchmark Radar + Meta Insights -->
+        <div id="statsOverviewInsightsGrid" class="stats-insights-grid hidden">
+          <div id="statsBenchmarkCard" class="stats-insights-card"></div>
+          <div id="statsMetaInsightsCard" class="stats-insights-card"></div>
+        </div>
+      </section>
+
+      <!-- Sub-Tabs: 最近对局 / 赛季英雄数据 / 战报与拍档 / 英雄榜与省榜 -->
+      <section id="statsDetailsSection" class="stats-details-section hidden">
+        <div class="stats-subtabs-bar">
+          <div class="stats-subtabs" id="statsSubTabs" role="tablist">
+            <button type="button" class="stats-subtab active" data-subtab="matches" role="tab">
+              最近对局 <span class="subtab-count" id="statsSubtabMatchCount">0</span>
+            </button>
+            <button type="button" class="stats-subtab" data-subtab="heroes" role="tab">
+              赛季英雄数据 <span class="subtab-count" id="statsSubtabHeroCount">0</span>
+            </button>
+            <button type="button" class="stats-subtab" data-subtab="report" role="tab">
+              战报与拍档
+            </button>
+            <button type="button" class="stats-subtab" data-subtab="billboard" role="tab">
+              英雄榜与省榜
+            </button>
+          </div>
+          <span id="statsMatchCountHint" class="hint-text"></span>
+        </div>
+
+        <!-- Sub-Tab 1: Recent Matches -->
+        <div id="statsMatchesPane" class="stats-subtab-pane">
+          <div id="statsMatchFilterBar" class="stats-match-filter-bar">
+            <div class="stats-mode-toggle" id="statsMatchResultToggle" role="group" aria-label="对局胜负筛选">
+              <button type="button" class="mode-seg-btn stats-res-filter-btn active" data-res-filter="all">全部</button>
+              <button type="button" class="mode-seg-btn stats-res-filter-btn" data-res-filter="win">胜</button>
+              <button type="button" class="mode-seg-btn stats-res-filter-btn" data-res-filter="loss">负</button>
+              <button type="button" class="mode-seg-btn stats-res-filter-btn" data-res-filter="draw">平</button>
+            </div>
+            <select id="statsMatchRoleFilter" class="select select-sm">
+              <option value="">全部职责</option>
+              <option value="重装">重装</option>
+              <option value="输出">输出</option>
+              <option value="支援">支援</option>
+            </select>
+            <input type="text" id="statsMatchHeroSearch" class="input input-sm" placeholder="筛选英雄名..." />
+            <span id="statsMatchFilterCount" class="hint-text"></span>
+          </div>
+          <div id="statsMatchList" class="stats-match-list"></div>
+          <div id="statsLoadMoreWrap" class="stats-load-more-wrap hidden">
+            <button type="button" class="btn" id="btnStatsLoadMore">加载更多对局</button>
+          </div>
+        </div>
+
+        <!-- Sub-Tab 2: Season Hero Stats -->
+        <div id="statsHeroesPane" class="stats-subtab-pane hidden">
+          <div id="statsHeroControlsBar" class="stats-hero-controls-bar">
+            <div id="statsHeroQueueToggle" class="stats-mode-toggle" role="group" aria-label="队列筛选">
+              <button type="button" class="mode-seg-btn hero-queue-btn active" data-queue="all">全部</button>
+              <button type="button" class="mode-seg-btn hero-queue-btn" data-queue="preset">预设职责</button>
+              <button type="button" class="mode-seg-btn hero-queue-btn" data-queue="open">开放职责</button>
+              <button type="button" class="mode-seg-btn hero-queue-btn" data-queue="v6">6v6</button>
+            </div>
+            <div id="statsHeroMetricToggle" class="stats-mode-toggle" role="group" aria-label="指标维度">
+              <button type="button" class="mode-seg-btn hero-metric-btn active" data-metric="ave">场均</button>
+              <button type="button" class="mode-seg-btn hero-metric-btn" data-metric="per10">每10分钟</button>
+              <button type="button" class="mode-seg-btn hero-metric-btn" data-metric="total">赛季累计</button>
+            </div>
+          </div>
+          <div id="statsHeroTableWrap" class="stats-hero-table-wrap"></div>
+        </div>
+
+        <!-- Sub-Tab 3: Weekly / Daily Report & Partners -->
+        <div id="statsReportPane" class="stats-subtab-pane hidden">
+          <div id="statsReportControls" class="stats-report-controls">
+            <div class="stats-mode-toggle" id="statsReportTimeToggle" role="group" aria-label="战报时间">
+              <button type="button" class="mode-seg-btn report-time-btn active" data-time-type="sevenDays">近7天</button>
+              <button type="button" class="mode-seg-btn report-time-btn" data-time-type="today">今日</button>
+            </div>
+            <div class="stats-mode-toggle" id="statsReportRoleToggle" role="group" aria-label="职责类型">
+              <button type="button" class="mode-seg-btn report-role-btn active" data-role-type="preset">预设职责</button>
+              <button type="button" class="mode-seg-btn report-role-btn" data-role-type="open">开放职责</button>
+            </div>
+            <button type="button" class="btn btn-sm btn-accent" id="btnStatsLoadReport">刷新战报</button>
+            <span id="statsReportStatus" class="hint-text"></span>
+          </div>
+          <div id="statsReportBody" class="stats-report-body"></div>
+        </div>
+
+        <!-- Sub-Tab 4: Hero Billboard & Province Leaderboard -->
+        <div id="statsBillboardPane" class="stats-subtab-pane hidden">
+          <div class="stats-billboard-grid">
+            <section id="statsHeroBillboardCard" class="stats-board-card">
+              <div class="stats-board-head">
+                <div class="stats-board-title-wrap">
+                  <h3 class="stats-board-title">英雄榜</h3>
+                  <span id="statsHeroBillboardStatus" class="hint-text"></span>
+                </div>
+                <button type="button" class="btn btn-sm btn-accent" id="btnStatsLoadBillboard">刷新英雄榜</button>
+              </div>
+              <div id="statsHeroBillboardList" class="stats-board-body"></div>
+            </section>
+
+            <section id="statsProvinceRankCard" class="stats-board-card">
+              <div class="stats-board-head">
+                <div class="stats-board-title-wrap">
+                  <h3 class="stats-board-title">省榜 / 战区排行榜</h3>
+                  <span id="statsProvinceRankStatus" class="hint-text"></span>
+                </div>
+                <div class="stats-province-controls">
+                  <select id="statsProvinceSelect" class="select select-sm" aria-label="选择省市">
+                    <option value="">全国</option>
+                    <option value="北京">北京</option>
+                    <option value="上海">上海</option>
+                    <option value="广东">广东</option>
+                    <option value="浙江">浙江</option>
+                    <option value="江苏">江苏</option>
+                    <option value="四川">四川</option>
+                    <option value="湖北">湖北</option>
+                    <option value="湖南">湖南</option>
+                    <option value="河南">河南</option>
+                    <option value="山东">山东</option>
+                    <option value="福建">福建</option>
+                    <option value="陕西">陕西</option>
+                    <option value="重庆">重庆</option>
+                    <option value="天津">天津</option>
+                    <option value="辽宁">辽宁</option>
+                    <option value="安徽">安徽</option>
+                  </select>
+                  <select id="statsProvinceRoleSelect" class="select select-sm" aria-label="选择职责类型">
+                    <option value="preset">预设职责</option>
+                    <option value="open">开放职责</option>
+                  </select>
+                  <button type="button" class="btn btn-sm btn-accent" id="btnStatsLoadProvince">查询省榜</button>
+                </div>
+              </div>
+              <div id="statsProvinceSelfBanner" class="stats-province-self-banner hidden"></div>
+              <div id="statsProvinceRankList" class="stats-board-body"></div>
+            </section>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- Player & Metadata Modal -->
+  <div id="playerModal" class="modal-backdrop hidden">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h2 id="playerTitle">播放与标注</h2>
+        <button class="icon-btn" data-close="playerModal">✕</button>
+      </div>
+      <div class="modal-body player-layout">
+        <div class="player-pane">
+          <video id="videoPlayer" controls playsinline></video>
+          <div class="speed-bar">
+            <span>倍速：</span>
+            <button class="chip speed-btn" data-rate="0.5">0.5x</button>
+            <button class="chip speed-btn active" data-rate="1">1.0x</button>
+            <button class="chip speed-btn" data-rate="1.5">1.5x</button>
+            <button class="chip speed-btn" data-rate="2">2.0x</button>
+            <button class="chip" id="btnPrevVideo" title="上一个视频">◀ 上一条</button>
+            <button class="chip" id="btnNextVideo" title="下一个视频">下一条 ▶</button>
+            <span class="orig-file-name" id="playerOrigName"></span>
+          </div>
+        </div>
+        <div class="meta-pane">
+          <div class="form-row">
+            <label>自定义标题 / 别名（不改原文件名，不影响游戏读取）</label>
+            <input type="text" id="metaAlias" class="input" placeholder="例如：漓江塔开大五杀翻盘" />
+          </div>
+          <div class="form-grid-2">
+            <div class="form-row">
+              <label>英雄</label>
+              <select id="metaHero" class="select"></select>
+            </div>
+            <div class="form-row">
+              <label>地图</label>
+              <select id="metaMap" class="select"></select>
+            </div>
+          </div>
+          <div class="form-row">
+            <label>快捷标签（点击切换）</label>
+            <div id="metaPresetTags" class="chip-group"></div>
+          </div>
+          <div class="form-row">
+            <label>自定义标签（逗号分隔）</label>
+            <input type="text" id="metaCustomTags" class="input" placeholder="例如：天梯, 朋友开黑" />
+          </div>
+          <div class="form-row">
+            <label>备注</label>
+            <textarea id="metaNotes" class="textarea" rows="2" placeholder="记录当时的操作细节..."></textarea>
+          </div>
+          <div class="form-row inline-check">
+            <label><input type="checkbox" id="metaFav" /> 设为收藏亮点</label>
+          </div>
+          <div class="modal-footer-inline">
+            <button class="btn btn-danger" id="btnDeleteVideo">移入回收站</button>
+            <div class="spacer"></div>
+            <button class="btn" id="btnPlayerTrimExport" title="以当前播放时间作为裁剪起点导出">从此处裁剪导出</button>
+            <button class="btn" id="btnPlayerExport">压制 / 改名导出</button>
+            <button class="btn btn-accent" id="btnSaveMeta">保存标注</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Export & Transcode Modal -->
+  <div id="exportModal" class="modal-backdrop hidden">
+    <div class="modal modal-md">
+      <div class="modal-header">
+        <h2>一键压制 / 快速改名导出</h2>
+        <button class="icon-btn" data-close="exportModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="mode-grid" id="exportModeGrid">
+          <button class="mode-card active" data-mode="target_size">
+            <div class="mode-title">目标体积封顶</div>
+            <div class="mode-desc">1080p · 60fps · 默认 24MB 精准控体积</div>
+          </button>
+          <button class="mode-card" data-mode="wechat">
+            <div class="mode-title">微信 / QQ 极速分享</div>
+            <div class="mode-desc">720p · 30fps · H.264 轻量体积</div>
+          </button>
+          <button class="mode-card" data-mode="bilibili">
+            <div class="mode-title">B站 / 高清存档</div>
+            <div class="mode-desc">1080p · 60fps · 高码率清晰画质</div>
+          </button>
+          <button class="mode-card" data-mode="copy">
+            <div class="mode-title">仅改名无损复制</div>
+            <div class="mode-desc">秒级完成 · 未裁剪时无需 FFmpeg</div>
+          </button>
+          <button class="mode-card" data-mode="gif">
+            <div class="mode-title">GIF 动图表情包</div>
+            <div class="mode-desc">360p · 10fps · 个位数 MB 轻量</div>
+          </button>
+          <button class="mode-card" data-mode="custom">
+            <div class="mode-title">自定义参数</div>
+            <div class="mode-desc">自选分辨率 / 帧率 / CRF</div>
+          </button>
+        </div>
+
+        <div id="targetSizeBox" class="custom-box">
+          <div class="form-row">
+            <label>目标文件体积上限（MB）</label>
+            <div class="input-group" style="align-items:center; flex-wrap:wrap;">
+              <input type="number" id="expTargetSizeMb" class="input num-sm" style="width:92px;" min="1" max="500" step="0.5" value="24" />
+              <span class="unit-text">MB</span>
+              <button type="button" class="chip size-preset-btn" data-mb="24">微信 ≤ 24 MB</button>
+              <button type="button" class="chip size-preset-btn" data-mb="9.5">Discord ≤ 9.5 MB</button>
+              <button type="button" class="chip size-preset-btn" data-mb="4.8">极小 ≤ 4.8 MB</button>
+            </div>
+            <div id="targetBitrateHint" class="hint-text" style="margin-top:4px;"></div>
+          </div>
+        </div>
+
+        <div id="gifOptionsBox" class="custom-box hidden">
+          <div class="form-row">
+            <label>GIF 速度与体积档位</label>
+            <select id="expGifQuality" class="select">
+              <option value="balanced" selected>小体积极速（推荐 · 360p 10fps · 约 4~5 MB / ~4秒）</option>
+              <option value="fast">秒出模式（360p 10fps · 极速直出 · 约 5~6 MB / ~2秒）</option>
+              <option value="hd">高清模式（480p 10fps · 更清晰 · 仍保持个位数 MB）</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="trim-box">
+          <div class="trim-header">
+            <span>片段裁剪（默认仅裁掉片尾残余部分，保留出 Logo 画面）</span>
+            <div class="trim-quick">
+              <button type="button" class="chip" id="btnAutoCut">自动识别切点</button>
+              <button type="button" class="chip" id="btnToggleManualTrim">手动起止</button>
+              <button type="button" class="chip" id="btnSaveTrimDefault">保存为默认</button>
+              <button type="button" class="chip" id="btnClearTrim">清空裁剪</button>
+            </div>
+          </div>
+          <div id="quickTrimBox" class="trim-options-col">
+            <div class="trim-option-row">
+              <label class="inline-check"><input type="checkbox" id="expTrimIntro" /> <span>裁剪掉特写（开场动画）</span></label>
+              <div class="trim-right">
+                <input type="number" id="expIntroSec" class="input num-sm" min="0" step="0.1" value="5.2" />
+                <span class="unit-text">秒</span>
+              </div>
+            </div>
+            <div class="trim-option-row">
+              <label class="inline-check"><input type="checkbox" id="expTrimOutro" checked /> <span>裁剪掉片尾 Logo</span></label>
+              <div class="trim-right">
+                <select id="expOutroMode" class="select select-sm">
+                  <option value="keep_logo">一级：仅裁掉残余部分（保留出 Logo 画面）</option>
+                  <option value="full">二级：裁掉正文外的所有片尾（无 Logo）</option>
+                </select>
+                <input type="number" id="expOutroSec" class="input num-sm" min="0" step="0.1" value="4.5" />
+                <span class="unit-text">秒</span>
+              </div>
+            </div>
+          </div>
+          <div id="manualTrimInputs" class="form-grid-2 hidden">
+            <div class="form-row">
+              <label>开始时间（秒，留空不裁片头）</label>
+              <input type="number" id="expTrimStart" class="input" min="0" step="0.5" placeholder="例如：5.2" />
+            </div>
+            <div class="form-row">
+              <label>结束时间（秒，留空表示到结尾）</label>
+              <input type="number" id="expTrimEnd" class="input" min="0" step="0.5" placeholder="留空表示到结尾" />
+            </div>
+          </div>
+        </div>
+
+        <div id="customEncodeBox" class="custom-box hidden">
+          <div class="form-grid-3">
+            <div class="form-row">
+              <label>分辨率</label>
+              <select id="expCustomRes" class="select">
+                <option value="orig">保持原分辨率</option>
+                <option value="1080" selected>1080p</option>
+                <option value="720">720p</option>
+                <option value="540">540p</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label>帧率</label>
+              <select id="expCustomFps" class="select">
+                <option value="orig">保持原帧率</option>
+                <option value="60" selected>60 fps</option>
+                <option value="30">30 fps</option>
+              </select>
+            </div>
+            <div class="form-row" id="expCrfCol">
+              <label>画质 CRF (越小越清晰)</label>
+              <input type="number" id="expCustomCrf" class="input" min="14" max="36" value="23" />
+            </div>
+          </div>
+        </div>
+
+        <div id="visualEnhanceBox" class="custom-box">
+          <div class="trim-header">
+            <span>竖屏构图与 HUD 隐私保护（非无损/非 GIF 模式生效）</span>
+          </div>
+          <div class="trim-options-col">
+            <div class="trim-option-row">
+              <label class="inline-check"><input type="checkbox" id="expVertical9x16" /> <span>一键 9:16 竖屏转码（抖音 / 小红书 / B站竖屏）</span></label>
+              <div class="trim-right">
+                <select id="expVerticalStyle" class="select select-sm">
+                  <option value="blur_bg">模糊背景保留完整画面</option>
+                  <option value="center_crop">准星居中全屏裁切</option>
+                </select>
+              </div>
+            </div>
+            <div class="form-grid-2">
+              <label class="inline-check"><input type="checkbox" id="expBlurTopAuthor" /> <span>隐藏左上角“由 XXX”</span></label>
+              <label class="inline-check"><input type="checkbox" id="expBlurBottomTag" /> <span>隐藏左下角战网 ID</span></label>
+            </div>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <label>导出文件名（自动清理非法字符，原文件不受影响）</label>
+          <input type="text" id="expFileName" class="input" />
+          <div class="tpl-bar">
+            <span>快速模板：</span>
+            <button class="chip tpl-btn" data-tpl="{hero}_{date}_{alias}">{英雄}_{日期}_{标题}</button>
+            <button class="chip tpl-btn" data-tpl="{hero}_{map}_{tags}">{英雄}_{地图}_{标签}</button>
+            <button class="chip tpl-btn" data-tpl="{alias}">{仅标题}</button>
+            <button class="chip tpl-btn" data-tpl="{orig}">{原文件名}</button>
+          </div>
+          <div class="preview-line">最终文件：<code id="expPreviewName"></code></div>
+        </div>
+
+        <div class="form-row">
+          <label>输出方式</label>
+          <div class="stats-mode-toggle" id="expDestToggle" role="group" aria-label="输出方式">
+            <button type="button" class="mode-seg-btn exp-dest-btn active" data-dest="clipboard">输出到剪贴板（关闭软件自动清理）</button>
+            <button type="button" class="mode-seg-btn exp-dest-btn" data-dest="folder">保存到指定文件夹</button>
+          </div>
+          <div id="expClipboardHint" class="hint-text">压制完成后自动复制文件到剪贴板，可直接 Ctrl+V 发给微信/QQ；关闭小助手后自动删除临时文件。</div>
+        </div>
+
+        <div id="expOutputDirRow" class="form-row hidden">
+          <label>导出目录</label>
+          <div class="input-group">
+            <input type="text" id="expOutputDir" class="input" />
+            <button class="btn" id="btnPickExportDir">浏览...</button>
+          </div>
+        </div>
+
+        <div id="exportProgressBox" class="progress-box hidden">
+          <div class="progress-track"><div class="progress-fill" id="expProgressFill"></div></div>
+          <div class="progress-meta">
+            <span id="expProgressText">准备中...</span>
+            <span id="expProgressPct">0%</span>
+          </div>
+        </div>
+
+        <div id="exportDoneActions" class="done-actions hidden">
+          <button class="btn btn-accent" id="btnCopyExportedFile">复制文件（可直接 Ctrl+V 发微信/QQ）</button>
+          <button class="btn" id="btnRevealExported">打开所在文件夹</button>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn hidden" id="btnCancelExport">取消任务</button>
+        <div class="spacer"></div>
+        <button class="btn" data-close="exportModal">关闭</button>
+        <button class="btn btn-accent" id="btnStartExport">导出并复制到剪贴板</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Migrate Modal -->
+  <div id="migrateModal" class="modal-backdrop hidden">
+    <div class="modal modal-md">
+      <div class="modal-header">
+        <h2>无感迁移视频目录（释放 C 盘）</h2>
+        <button class="icon-btn" data-close="migrateModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="info-box">
+          <div><strong>配置文件：</strong><span id="migIniPath"></span></div>
+          <div><strong>当前游戏读取目录：</strong><span id="migCurDir"></span></div>
+          <div><strong>当前待迁移视频：</strong><span id="migCountInfo"></span></div>
+          <div id="migGameWarn" class="warn-text hidden">检测到守望先锋正在运行，请先退出游戏后再迁移，否则游戏退出时会把配置覆写回旧路径。</div>
+        </div>
+        <div class="form-row">
+          <label>迁移目标目录（例如 D:\OverwatchHighlights）</label>
+          <div class="input-group">
+            <input type="text" id="migTargetDir" class="input" placeholder="请选择非系统盘目录..." />
+            <button class="btn" id="btnPickMigrateDir">浏览...</button>
+          </div>
+        </div>
+        <div class="form-row inline-check">
+          <label><input type="checkbox" id="migDeleteSource" checked /> 复制并校验文件大小一致后，删除 C 盘原视频文件</label>
+        </div>
+        <div class="hint-text">操作前会自动备份 <code>Settings_v0.ini</code>，并更新 <code>[MovieExport.1] VideoPath</code>，确保游戏内仍可正常读取。</div>
+        <div id="migResultBox" class="result-box hidden"></div>
+      </div>
+      <div class="modal-footer">
+        <div class="spacer"></div>
+        <button class="btn" data-close="migrateModal">关闭</button>
+        <button class="btn btn-accent" id="btnExecuteMigrate">立即迁移并修改游戏配置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settingsModal" class="modal-backdrop hidden">
+    <div class="modal modal-md">
+      <div class="modal-header">
+        <h2>工具设置</h2>
+        <button class="icon-btn" data-close="settingsModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <label>FFmpeg 路径（若使用内置完整版或系统 PATH 已配置可留空）</label>
+          <div class="input-group">
+            <input type="text" id="setFfmpegPath" class="input" placeholder="留空则自动探测内置目录或系统 PATH" />
+            <button class="btn" id="btnPickFfmpeg">选择 ffmpeg.exe</button>
+          </div>
+        </div>
+        <div class="form-row">
+          <label>默认导出目录</label>
+          <div class="input-group">
+            <input type="text" id="setExportDir" class="input" />
+            <button class="btn" id="btnPickSetExportDir">浏览...</button>
+          </div>
+        </div>
+        <div class="form-row">
+          <label>默认快速重命名模板</label>
+          <input type="text" id="setNamingTemplate" class="input" placeholder="{hero}_{date}_{alias}" />
+        </div>
+        <div class="form-row">
+          <label>手动覆盖视频目录（通常留空，自动跟随 Settings_v0.ini）</label>
+          <div class="input-group">
+            <input type="text" id="setCustomVideoDir" class="input" placeholder="留空表示自动读取游戏配置" />
+            <button class="btn" id="btnPickCustomVideoDir">浏览...</button>
+          </div>
+        </div>
+        <div class="custom-box">
+          <div class="form-grid-2" style="margin-bottom:8px;">
+            <div class="form-row inline-check">
+              <label><input type="checkbox" id="setDefaultTrimIntro" /> 导出时默认裁剪掉特写</label>
+            </div>
+            <div class="form-row inline-check">
+              <label><input type="checkbox" id="setDefaultTrimOutro" /> 导出时默认裁剪掉片尾 Logo</label>
+            </div>
+          </div>
+          <div class="form-row" style="margin-bottom:8px;">
+            <label>片尾裁剪默认级别</label>
+            <select id="setDefaultOutroMode" class="select">
+              <option value="keep_logo">一级：仅裁掉残余部分（保留出 Logo 画面）</option>
+              <option value="full">二级：裁掉正文外的所有片尾（无 Logo）</option>
+            </select>
+          </div>
+          <div class="form-grid-3">
+            <div class="form-row">
+              <label>特写时长（秒）</label>
+              <input type="number" id="setDefaultIntroSec" class="input" min="0" step="0.1" value="5.2" />
+            </div>
+            <div class="form-row">
+              <label>一级片尾残余（秒）</label>
+              <input type="number" id="setDefaultOutroKeepSec" class="input" min="0" step="0.1" value="4.5" />
+            </div>
+            <div class="form-row">
+              <label>二级全部片尾（秒）</label>
+              <input type="number" id="setDefaultOutroFullSec" class="input" min="0" step="0.1" value="7.4" />
+            </div>
+          </div>
+        </div>
+        <div class="info-box cache-box">
+          <div><strong>缩略图缓存：</strong><span id="setCacheInfo">统计中...</span></div>
+          <button type="button" class="btn btn-sm" id="btnClearCache">清理缩略图缓存</button>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <div class="spacer"></div>
+        <button class="btn" data-close="settingsModal">取消</button>
+        <button class="btn btn-accent" id="btnSaveSettings">保存设置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MovieExport.1 Game Quality Tuning Modal -->
+  <div id="iniModal" class="modal-backdrop hidden">
+    <div class="modal modal-md">
+      <div class="modal-header">
+        <h2>OW 游戏内保存亮眼/回放预设（[MovieExport.1]）</h2>
+        <button class="icon-btn" data-close="iniModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="info-box">
+          <div><strong>说明：</strong>此处修改的是《守望先锋》游戏内部点击“保存”时的原生渲染参数，并非本工具二次压制/导出视频的设置。</div>
+          <div><strong>配置文件：</strong><span id="iniFilePath"></span></div>
+          <div><strong>游戏内保存目录：</strong><span id="iniCurVideoPath"></span></div>
+          <div id="iniGameWarn" class="warn-text hidden">检测到守望先锋正在运行，请先退出游戏后再保存，否则游戏退出时会覆盖修改。</div>
+        </div>
+        <div class="tpl-bar">
+          <span>快捷推荐方案：</span>
+          <button type="button" class="chip" data-ini-preset="balanced">推荐 1080p60 硬件加速</button>
+          <button type="button" class="chip" data-ini-preset="ultra">超清 1440p60 2x超采样</button>
+          <button type="button" class="chip" data-ini-preset="lite">轻量 720p30 省资源</button>
+        </div>
+        <div class="form-grid-3">
+          <div class="form-row">
+            <label>导出分辨率（Height）</label>
+            <select id="iniHeight" class="select">
+              <option value="">保持默认 / 不修改</option>
+              <option value="720">720p (1280×720)</option>
+              <option value="1080">1080p (1920×1080)</option>
+              <option value="1440">1440p / 2K (2560×1440)</option>
+              <option value="2160">2160p / 4K (3840×2160)</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>导出帧率（FPS）</label>
+            <select id="iniFps" class="select">
+              <option value="">保持默认 / 不修改</option>
+              <option value="30">30 fps</option>
+              <option value="60">60 fps</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>画质档位（Quality）</label>
+            <select id="iniQuality" class="select">
+              <option value="">保持默认 / 不修改</option>
+              <option value="0">0 - 极低</option>
+              <option value="1">1 - 低</option>
+              <option value="2">2 - 中</option>
+              <option value="3">3 - 高 / 极高</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>超采样倍率（SuperSample）</label>
+            <select id="iniSuperSample" class="select">
+              <option value="">保持默认 / 不修改</option>
+              <option value="1">1x（原生分辨率）</option>
+              <option value="2">2x（锐利超采样）</option>
+              <option value="3">3x（极致超采样 · 极吃显卡）</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>封装与编码模式（Type）</label>
+            <select id="iniType" class="select">
+              <option value="">保持默认 / 不修改</option>
+              <option value="0">0 - MP4 (H.264 推荐)</option>
+              <option value="1">1 - WebM (VP8/VP9)</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>硬件加速导出（UseHardware）</label>
+            <select id="iniUseHardware" class="select">
+              <option value="">保持默认 / 不修改</option>
+              <option value="1">1 - 开启硬件编码（快）</option>
+              <option value="0">0 - 关闭（软件渲染）</option>
+            </select>
+          </div>
+        </div>
+        <div class="hint-text">仅安全更新 <code>Settings_v0.ini</code> 中 <code>[MovieExport.1]</code> 节点下的视频导出参数，保存前自动创建时间戳备份；其余游戏设置与游戏客户端文件均保持原样。</div>
+        <div id="iniResultBox" class="result-box hidden"></div>
+      </div>
+      <div class="modal-footer">
+        <div class="spacer"></div>
+        <button class="btn" data-close="iniModal">关闭</button>
+        <button class="btn btn-accent" id="btnSaveIniConfig">备份并写入游戏原生配置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Account Control & Crosshair Memo Modal (Read-Only Safe Local Memo) -->
+  <div id="memoModal" class="modal-backdrop hidden">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h2>多账号灵敏度与准星备忘录（纯本地合规版）</h2>
+        <button class="icon-btn" data-close="memoModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="info-box compliance-box">
+          <strong>安全合规说明：</strong>《守望先锋》控制、灵敏度、英雄独立键位与准星参数均存储在暴雪战网云端，无法也不应通过本地工具强行覆写。本功能仅作<strong>纯本地备忘记录</strong>，仅以只读方式识别战网历史账号名用于快速建档，绝不触碰游戏进程或客户端文件。
+        </div>
+        <div class="memo-layout">
+          <div class="memo-sidebar">
+            <div class="memo-side-actions">
+              <button type="button" class="btn btn-sm btn-accent" id="btnMemoNew">+ 新建备忘</button>
+              <button type="button" class="btn btn-sm" id="btnMemoExportJson">导出JSON</button>
+              <button type="button" class="btn btn-sm" id="btnMemoImportJson">导入JSON</button>
+              <input type="file" id="memoImportFile" accept=".json" class="hidden" />
+            </div>
+            <div id="memoDetectedWrap" class="hidden">
+              <div class="hint-text" style="margin-bottom:4px;">只读识别到的战网账号（点击建档）：</div>
+              <div id="memoDetectedList" class="chip-group"></div>
+            </div>
+            <div id="memoAccountList" class="memo-list"></div>
+          </div>
+          <div class="memo-editor">
+            <div class="form-grid-2">
+              <div class="form-row">
+                <label>账号名称 / 代号 *</label>
+                <input type="text" id="memoAccountName" class="input" placeholder="例如：主号 / 源氏小号" />
+              </div>
+              <div class="form-row">
+                <label>战网 BattleTag（可选）</label>
+                <input type="text" id="memoBattleTag" class="input" placeholder="例如：Player#51234" />
+              </div>
+            </div>
+            <div class="form-grid-3">
+              <div class="form-row">
+                <label>鼠标 DPI</label>
+                <input type="number" id="memoDpi" class="input" min="50" max="32000" step="50" value="800" />
+              </div>
+              <div class="form-row">
+                <label>全局灵敏度 <span id="memoEdpiBadge" class="edpi-badge">eDPI: 3200</span></label>
+                <input type="number" id="memoSens" class="input" min="0.1" max="100" step="0.05" value="4.0" />
+              </div>
+              <div class="form-row">
+                <label>开镜相对灵敏度（%）</label>
+                <input type="number" id="memoScopedSens" class="input" min="0.1" max="100" step="0.1" placeholder="例如：37.89" />
+              </div>
+            </div>
+            <div class="custom-box">
+              <div class="hint-text" style="margin-bottom:8px;">全局准星参数备忘</div>
+              <div class="form-grid-3">
+                <div class="form-row">
+                  <label>类型</label>
+                  <select id="memoChType" class="select">
+                    <option value="十字准星">十字准星</option>
+                    <option value="圆圈与十字">圆圈与十字</option>
+                    <option value="圆点">圆点</option>
+                    <option value="圆圈">圆圈</option>
+                    <option value="默认">默认</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label>颜色</label>
+                  <input type="text" id="memoChColor" class="input" value="绿色" placeholder="绿色 / 青色 / 黄色" />
+                </div>
+                <div class="form-row">
+                  <label>粗细 / 中心点大小</label>
+                  <div class="input-group">
+                    <input type="text" id="memoChThickness" class="input" value="1" placeholder="粗细" />
+                    <input type="text" id="memoChDot" class="input" value="2" placeholder="点" />
+                  </div>
+                </div>
+                <div class="form-row">
+                  <label>准星长度</label>
+                  <input type="text" id="memoChLength" class="input" value="6" />
+                </div>
+                <div class="form-row">
+                  <label>中心间距</label>
+                  <input type="text" id="memoChGap" class="input" value="4" />
+                </div>
+                <div class="form-row">
+                  <label>不透明度（%）</label>
+                  <input type="text" id="memoChOpacity" class="input" value="80" />
+                </div>
+              </div>
+            </div>
+            <div class="custom-box">
+              <div class="trim-header">
+                <span>英雄独立灵敏度 / 准星 / 改键备忘</span>
+                <button type="button" class="chip" id="btnMemoAddHeroRow">+ 添加英雄覆盖</button>
+              </div>
+              <div id="memoHeroRows" class="memo-hero-rows"></div>
+            </div>
+            <div class="form-row">
+              <label>通用按键 / 备忘说明</label>
+              <textarea id="memoNotes" class="textarea" rows="2" placeholder="例如：近战改鼠标侧键、关闭准星精确度同步..."></textarea>
+            </div>
+            <div class="modal-footer-inline">
+              <button type="button" class="btn btn-danger" id="btnMemoDelete">删除此备忘</button>
+              <div class="spacer"></div>
+              <button type="button" class="btn" id="btnMemoCopyText">复制文本摘要</button>
+              <button type="button" class="btn btn-accent" id="btnMemoSave">保存备忘</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- OW CN & Community Web Tools Modal -->
+  <div id="linksModal" class="modal-backdrop hidden">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h2>守望先锋常用国服与社区网页工具导航</h2>
+        <button class="icon-btn" data-close="linksModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="hint-text">收录国服官方战绩/数据入口、工坊代码与第三方工具链接，点击卡片即可在系统默认浏览器中安全打开。</div>
+        <div id="linksGridContainer" class="links-sections"></div>
+      </div>
+      <div class="modal-footer">
+        <div class="spacer"></div>
+        <button class="btn" data-close="linksModal">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="potgContextMenu" class="context-menu hidden" role="menu"></div>
+  <div id="quickExportToast" class="quick-export-toast hidden" role="status" aria-live="polite">
+    <div class="quick-exp-head">
+      <span id="quickExpTitle" class="quick-exp-title">正在快速压缩导出…</span>
+      <span id="quickExpPct" class="quick-exp-pct">0%</span>
+    </div>
+    <div class="progress-track quick-exp-track">
+      <div id="quickExpFill" class="progress-fill"></div>
+    </div>
+    <div id="quickExpMsg" class="quick-exp-msg">准备中...</div>
+    <div class="quick-exp-actions">
+      <button type="button" class="btn btn-sm btn-danger" id="btnQuickExpCancel">取消</button>
+      <button type="button" class="btn btn-sm btn-accent hidden" id="btnQuickExpRecopy">重新复制</button>
+      <button type="button" class="btn btn-sm hidden" id="btnQuickExpClose">关闭</button>
+    </div>
+  </div>
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

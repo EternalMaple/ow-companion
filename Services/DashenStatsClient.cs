@@ -1,0 +1,3580 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using OwPotgManager.Models;
+
+namespace OwPotgManager.Services;
+
+public sealed class DashenApiException : Exception
+{
+    public int StatusCode { get; }
+    public DashenApiException(string message, int statusCode = 0) : base(message) => StatusCode = statusCode;
+}
+
+public sealed class DashenStatsClient : IDisposable
+{
+    private const string ApiRoot = "https://datamsapi.ds.163.com/v1/a19ld5tool";
+    private const string ClientType = "60";
+    private const string OriginUrl = "https://act.ds.163.com";
+    private const string RefererUrl = "https://act.ds.163.com/";
+    private const string UserAgent =
+        "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.0.0 Safari/537.36 app/df_client dfVersion/100111";
+    private static readonly TimeSpan MinInterval = TimeSpan.FromMilliseconds(250);
+    private static readonly TimeSpan MemoryCacheTtl = TimeSpan.FromMinutes(5);
+
+    private static readonly HashSet<string> UnrankedSentinels = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "", "0", "none", "null", "unranked", "placement", "placements", "placing", "未定级", "定级中"
+    };
+
+    private readonly HttpClient _http;
+    private readonly string _matchCacheDir;
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly ConcurrentDictionary<string, string> _customerTokenCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string> _selfCustomerTokenCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, (DateTime ExpiresUtc, DashenPlayerOverview Value)> _playerCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (DateTime ExpiresUtc, DashenFriendsResponse Value)> _friendsCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (DateTime ExpiresUtc, DashenMatchDetailResponse Value)> _matchDetailCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (DateTime ExpiresUtc, DashenShareReportResponse Value)> _shareReportCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (DateTime ExpiresUtc, DashenHeroBillboardResponse Value)> _heroBillboardCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (DateTime ExpiresUtc, DashenProvinceRankResponse Value)> _provinceRankCache = new(StringComparer.Ordinal);
+
+    private readonly object _guardLock = new();
+    private DateTime _lastFinishedUtc = DateTime.MinValue;
+    private bool _blocked403;
+    private DateTime _retryAfterUtc = DateTime.MinValue;
+
+    public DashenStatsClient(string? customDataDir = null, HttpMessageHandler? customHandler = null)
+    {
+        var dataDir = customDataDir ?? Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "OwPotgManager");
+        _matchCacheDir = Path.Combine(dataDir, "dashen-match-cache");
+        Directory.CreateDirectory(_matchCacheDir);
+
+        _http = customHandler != null ? new HttpClient(customHandler) : new HttpClient();
+        _http.Timeout = TimeSpan.FromSeconds(15);
+    }
+
+    public (bool Blocked403, int CooldownRemainingSec) GetGuardState()
+    {
+        lock (_guardLock)
+        {
+            var now = DateTime.UtcNow;
+            var rem = _retryAfterUtc > now
+                ? (int)Math.Ceiling((_retryAfterUtc - now).TotalSeconds)
+                : 0;
+            return (_blocked403, rem);
+        }
+    }
+
+    public (int MemoryCleared, int DiskCleared) ClearAllCaches()
+    {
+        var mem = _playerCache.Count
+                  + _friendsCache.Count
+                  + _matchDetailCache.Count
+                  + _shareReportCache.Count
+                  + _heroBillboardCache.Count
+                  + _provinceRankCache.Count
+                  + _customerTokenCache.Count
+                  + _selfCustomerTokenCache.Count;
+
+        _playerCache.Clear();
+        _friendsCache.Clear();
+        _matchDetailCache.Clear();
+        _shareReportCache.Clear();
+        _heroBillboardCache.Clear();
+        _provinceRankCache.Clear();
+        _customerTokenCache.Clear();
+        _selfCustomerTokenCache.Clear();
+
+        var disk = 0;
+        if (Directory.Exists(_matchCacheDir))
+        {
+            foreach (var fi in new DirectoryInfo(_matchCacheDir).EnumerateFiles("v2_*.json"))
+            {
+                try
+                {
+                    fi.Delete();
+                    disk++;
+                }
+                catch
+                {
+                    // Ignore transient file lock
+                }
+            }
+        }
+
+        return (mem, disk);
+    }
+
+    public void ClearAuthCaches()
+    {
+        _selfCustomerTokenCache.Clear();
+        _playerCache.Clear();
+        _friendsCache.Clear();
+        _shareReportCache.Clear();
+        _provinceRankCache.Clear();
+        _heroBillboardCache.Clear();
+        _customerTokenCache.Clear();
+    }
+
+    public void TripBlocked403ForTest()
+    {
+        lock (_guardLock) _blocked403 = true;
+    }
+
+    public string? TryGetCachedSelfCustomerToken(string? roleId)
+    {
+        if (string.IsNullOrWhiteSpace(roleId)) return null;
+        return _selfCustomerTokenCache.TryGetValue(roleId.Trim(), out var tok) && !string.IsNullOrWhiteSpace(tok)
+            ? tok
+            : null;
+    }
+
+    public static string NormalizeGameMode(string? gameMode)
+    {
+        var m = (gameMode ?? string.Empty).Trim().ToLowerInvariant();
+        if (m is "leisure" or "quick" or "quickplay" or "qp" or "快速" or "快速游戏")
+            return "leisure";
+        return "sport";
+    }
+
+    public static string GameModeToZh(string mode) =>
+        string.Equals(mode, "leisure", StringComparison.OrdinalIgnoreCase) ? "快速游戏" : "竞技比赛";
+
+    public static string NormalizeSeason(string? season)
+    {
+        var s = (season ?? string.Empty).Trim();
+        if (string.IsNullOrEmpty(s) ||
+            string.Equals(s, "current", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(s, "all", StringComparison.OrdinalIgnoreCase) ||
+            s == "当前" || s == "当前赛季")
+            return string.Empty;
+        return s;
+    }
+
+    public async Task<DashenPlayerOverview> QueryPlayerOverviewAsync(
+        DashenCredential cred,
+        DashenPlayerRequest req,
+        CancellationToken ct)
+    {
+        var btag = (req.BattleTag ?? string.Empty).Replace('＃', '#').Trim();
+        var customerToken = (req.CustomerToken ?? string.Empty).Trim();
+        if (!string.IsNullOrWhiteSpace(cred.RoleId) && !string.IsNullOrWhiteSpace(cred.SelfCustomerToken))
+            _selfCustomerTokenCache.TryAdd(cred.RoleId, cred.SelfCustomerToken.Trim());
+
+        var isSelf = req.Self ||
+                     (!string.IsNullOrWhiteSpace(btag) &&
+                      !string.IsNullOrWhiteSpace(cred.SavedBattleTag) &&
+                      string.Equals(btag, cred.SavedBattleTag.Trim(), StringComparison.OrdinalIgnoreCase));
+
+        if (string.IsNullOrWhiteSpace(customerToken) && string.IsNullOrWhiteSpace(btag) && !isSelf)
+            throw new DashenApiException("请输入要查询的国服战网 ID（例如 玩家#12345）。", 400);
+
+        var mode = NormalizeGameMode(req.GameMode);
+        var season = NormalizeSeason(req.Season);
+        var page = Math.Max(1, req.Page);
+
+        if (string.IsNullOrWhiteSpace(customerToken))
+        {
+            if (isSelf &&
+                _selfCustomerTokenCache.TryGetValue(cred.RoleId, out var selfCachedTok) &&
+                !string.IsNullOrWhiteSpace(selfCachedTok))
+            {
+                customerToken = selfCachedTok;
+            }
+
+            JsonElement? lastSearchRoot = null;
+            if (string.IsNullOrWhiteSpace(customerToken) && !string.IsNullOrWhiteSpace(btag))
+            {
+                var tokenKey = $"{cred.RoleId}|{btag}";
+                if (!_customerTokenCache.TryGetValue(tokenKey, out customerToken!) || string.IsNullOrWhiteSpace(customerToken))
+                {
+                    using var searchDoc = await SearchBnetAccountAsync(cred, btag, ct);
+                    lastSearchRoot = searchDoc.RootElement.Clone();
+                    customerToken = ExtractCustomerToken(searchDoc.RootElement, btag);
+                    if (!string.IsNullOrWhiteSpace(customerToken))
+                    {
+                        _customerTokenCache[tokenKey] = customerToken;
+                        if (isSelf) _selfCustomerTokenCache[cred.RoleId] = customerToken;
+                    }
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(customerToken) && isSelf)
+            {
+                var shareBundle = await FetchBestShareReportAsync(cred, mode, ct);
+                var exactName = shareBundle.ExactName;
+
+                if (!string.IsNullOrWhiteSpace(exactName) &&
+                    !string.Equals(exactName, btag, StringComparison.Ordinal))
+                {
+                    using var retryDoc = await SearchBnetAccountAsync(cred, exactName, ct);
+                    lastSearchRoot = retryDoc.RootElement.Clone();
+                    customerToken = ExtractCustomerToken(retryDoc.RootElement, exactName);
+                    if (!string.IsNullOrWhiteSpace(customerToken))
+                    {
+                        _selfCustomerTokenCache[cred.RoleId] = customerToken;
+                        _customerTokenCache[$"{cred.RoleId}|{exactName}"] = customerToken;
+                        btag = exactName;
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(customerToken))
+                {
+                    DashenFriendsResponse? friendsResp = null;
+                    try
+                    {
+                        friendsResp = await QueryFriendsAsync(cred, mode, season, ct);
+                        if (_selfCustomerTokenCache.TryGetValue(cred.RoleId, out var tokFromSelfCache) &&
+                            !string.IsNullOrWhiteSpace(tokFromSelfCache))
+                        {
+                            customerToken = tokFromSelfCache;
+                        }
+                        else
+                        {
+                            var matchFriend = friendsResp.Friends.FirstOrDefault(f =>
+                                !string.IsNullOrWhiteSpace(f.CustomerToken) &&
+                                (string.Equals(f.BnetId, cred.RoleId, StringComparison.OrdinalIgnoreCase) ||
+                                 (!string.IsNullOrWhiteSpace(exactName) && string.Equals(f.BattleTag, exactName, StringComparison.OrdinalIgnoreCase)) ||
+                                 (!string.IsNullOrWhiteSpace(btag) && string.Equals(f.BattleTag, btag, StringComparison.OrdinalIgnoreCase))));
+                            if (matchFriend != null)
+                            {
+                                customerToken = matchFriend.CustomerToken;
+                                _selfCustomerTokenCache[cred.RoleId] = customerToken;
+                            }
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(customerToken) &&
+                            string.IsNullOrWhiteSpace(btag) &&
+                            !string.IsNullOrWhiteSpace(exactName))
+                        {
+                            btag = exactName;
+                        }
+                    }
+                    catch (DashenApiException ex) when (ex.StatusCode is not (401 or 403 or 429))
+                    {
+                        // Ignore non-fatal friends lookup failure during self-report fallback
+                    }
+
+                    if (string.IsNullOrWhiteSpace(customerToken) && friendsResp != null)
+                    {
+                        customerToken = await TryDiscoverSelfTokenFromFriendsAsync(
+                            cred, btag, exactName, mode, season, shareBundle, friendsResp, ct);
+                        if (!string.IsNullOrWhiteSpace(customerToken))
+                        {
+                            _selfCustomerTokenCache[cred.RoleId] = customerToken;
+                            if (string.IsNullOrWhiteSpace(btag) && !string.IsNullOrWhiteSpace(exactName))
+                                btag = exactName;
+                        }
+                    }
+                }
+
+                var selfFullKey = $"self:{cred.RoleId}|{mode}|{season}|{page}";
+                if (string.IsNullOrWhiteSpace(customerToken))
+                {
+                    if (_playerCache.TryGetValue(selfFullKey, out var selfCachedOverview) && selfCachedOverview.ExpiresUtc > DateTime.UtcNow)
+                        return CloneOverview(selfCachedOverview.Value, fromCache: true);
+
+                    var selfFull = await TryQuerySelfFullOverviewAsync(
+                        cred,
+                        !string.IsNullOrWhiteSpace(btag) ? btag : exactName,
+                        mode,
+                        season,
+                        page,
+                        ct);
+                    if (selfFull != null)
+                    {
+                        _playerCache[selfFullKey] = (DateTime.UtcNow.Add(MemoryCacheTtl), selfFull);
+                        return selfFull;
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(customerToken) && shareBundle.HasContent)
+                {
+                    return BuildDegradedShareReportOverview(cred, btag, exactName, mode, season, shareBundle, lastSearchRoot);
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(customerToken))
+                throw new DashenApiException(BuildSearchNotFoundMessage(btag, lastSearchRoot), 404);
+        }
+
+        var cacheKey = $"{cred.RoleId}|{customerToken}|{mode}|{season}|{page}";
+        if (_playerCache.TryGetValue(cacheKey, out var cached) && cached.ExpiresUtc > DateTime.UtcNow)
+            return CloneOverview(cached.Value, fromCache: true);
+
+        using var cardDoc = page == 1 ? await QueryCardAsync(cred, customerToken, ct) : null;
+        using var countDoc = page == 1 ? await QueryCountInfoAsync(cred, customerToken, mode, season, ct) : null;
+        using var listDoc = await QueryMatchListAsync(cred, customerToken, mode, page, season, ct);
+
+        var overview = ParsePlayerOverview(
+            btag,
+            customerToken,
+            mode,
+            season,
+            cardDoc?.RootElement,
+            countDoc?.RootElement,
+            listDoc.RootElement);
+
+        _playerCache[cacheKey] = (DateTime.UtcNow.Add(MemoryCacheTtl), overview);
+        return overview;
+    }
+
+    public Task<DashenMatchDetailResponse> QueryMatchDetailAsync(
+        DashenCredential cred,
+        string customerToken,
+        string matchId,
+        CancellationToken ct) =>
+        QueryMatchDetailAsync(cred, customerToken, matchId, null, ct);
+
+    public async Task<DashenMatchDetailResponse> QueryMatchDetailAsync(
+        DashenCredential cred,
+        string customerToken,
+        string matchId,
+        string? gameMode = null,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(matchId))
+            throw new DashenApiException("缺少对局 ID。", 400);
+
+        var mode = NormalizeGameMode(gameMode);
+        var cleanToken = (customerToken ?? string.Empty).Trim();
+        var useOwnAccount = string.IsNullOrWhiteSpace(cleanToken);
+        var memKey = useOwnAccount
+            ? $"self_{cred.RoleId}|{matchId}"
+            : $"{cleanToken}|{matchId}";
+
+        if (_matchDetailCache.TryGetValue(memKey, out var memCached) && memCached.ExpiresUtc > DateTime.UtcNow)
+            return CloneMatchDetail(memCached.Value, fromCache: true);
+
+        var rawIdentity = useOwnAccount ? $"self|{cred.RoleId}|{matchId}" : $"{cleanToken}|{matchId}";
+        var shortHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(rawIdentity)))[..8].ToLowerInvariant();
+        var cachePath = useOwnAccount
+            ? Path.Combine(_matchCacheDir, $"v2_self_{SanitizeFilePart(cred.RoleId)}_{SanitizeFilePart(matchId)}_{shortHash}.json")
+            : Path.Combine(_matchCacheDir, $"v2_{SanitizeFilePart(cleanToken)}_{SanitizeFilePart(matchId)}_{shortHash}.json");
+        if (File.Exists(cachePath))
+        {
+            try
+            {
+                var cachedJson = await File.ReadAllTextAsync(cachePath, ct);
+                using var cachedDoc = JsonDocument.Parse(cachedJson);
+                var parsedCached = ParseMatchDetail(matchId, cachedDoc.RootElement, mode, cleanToken);
+                HarvestSelfCustomerToken(cred.RoleId, parsedCached, allowIsSelfFlag: useOwnAccount);
+                _matchDetailCache[memKey] = (DateTime.UtcNow.Add(MemoryCacheTtl), parsedCached);
+                return CloneMatchDetail(parsedCached, fromCache: true);
+            }
+            catch
+            {
+                // Corrupt cache entry will be re-fetched cleanly
+            }
+        }
+
+        string rawJson;
+        if (useOwnAccount)
+        {
+            using var doc = await SendAccountGetJsonAsync(
+                cred,
+                "queryMatchInfo",
+                new Dictionary<string, string> { ["matchId"] = matchId },
+                ct);
+            rawJson = doc.RootElement.GetRawText();
+        }
+        else
+        {
+            var endpoint = $"{ApiRoot}/customer/queryMatchInfo?matchId={Uri.EscapeDataString(matchId)}&token={Uri.EscapeDataString(cleanToken)}";
+            rawJson = await SendRawGetAsync(cred, endpoint, ct);
+        }
+
+        using var parsedDoc = JsonDocument.Parse(rawJson);
+        var parsed = ParseMatchDetail(matchId, parsedDoc.RootElement, mode, cleanToken);
+        HarvestSelfCustomerToken(cred.RoleId, parsed, allowIsSelfFlag: useOwnAccount);
+        _matchDetailCache[memKey] = (DateTime.UtcNow.Add(MemoryCacheTtl), parsed);
+        try
+        {
+            var tmp = cachePath + ".tmp";
+            await File.WriteAllTextAsync(tmp, rawJson, ct);
+            File.Move(tmp, cachePath, overwrite: true);
+        }
+        catch
+        {
+            // Ignore cache write errors
+        }
+        return parsed;
+    }
+
+    private void HarvestSelfCustomerToken(string roleId, DashenMatchDetailResponse detail, bool allowIsSelfFlag)
+    {
+        if (string.IsNullOrWhiteSpace(roleId)) return;
+        foreach (var p in detail.Allies.Concat(detail.Enemies))
+        {
+            if (string.IsNullOrWhiteSpace(p.CustomerToken)) continue;
+            var matchedById = string.Equals(p.BnetId, roleId, StringComparison.OrdinalIgnoreCase);
+            if (matchedById || (allowIsSelfFlag && p.IsSelf))
+            {
+                _selfCustomerTokenCache[roleId] = p.CustomerToken.Trim();
+                return;
+            }
+        }
+    }
+
+    private async Task<DashenPlayerOverview?> TryQuerySelfFullOverviewAsync(
+        DashenCredential cred,
+        string btag,
+        string mode,
+        string season,
+        int page,
+        CancellationToken ct)
+    {
+        var cardParams = new Dictionary<string, string>();
+        if (!string.IsNullOrEmpty(season)) cardParams["season"] = season;
+
+        var countParams = new Dictionary<string, string> { ["gameMode"] = mode };
+        if (!string.IsNullOrEmpty(season)) countParams["season"] = season;
+
+        var listParams = new Dictionary<string, string>
+        {
+            ["gameMode"] = mode,
+            ["page"] = page.ToString(CultureInfo.InvariantCulture)
+        };
+        if (!string.IsNullOrEmpty(season)) listParams["season"] = season;
+
+        using var cardDoc = page == 1 ? await TryAccountGetOptionalAsync(cred, "queryCard", cardParams, ct) : null;
+        using var countDoc = page == 1 ? await TryAccountGetOptionalAsync(cred, "queryCountInfo", countParams, ct) : null;
+        using var listDoc = await TryAccountGetOptionalAsync(cred, "queryMatchList", listParams, ct);
+
+        if (cardDoc == null && countDoc == null && listDoc == null)
+            return null;
+
+        _selfCustomerTokenCache.TryGetValue(cred.RoleId, out var knownTok);
+        var overview = ParsePlayerOverview(
+            btag,
+            knownTok ?? string.Empty,
+            mode,
+            season,
+            cardDoc?.RootElement,
+            countDoc?.RootElement,
+            listDoc?.RootElement);
+
+        if (!string.IsNullOrWhiteSpace(overview.CustomerToken))
+            _selfCustomerTokenCache[cred.RoleId] = overview.CustomerToken;
+
+        var hasContent = overview.RoleRanks.Count > 0 ||
+                         overview.HeroStats.Count > 0 ||
+                         overview.Matches.Count > 0 ||
+                         !string.IsNullOrWhiteSpace(overview.BnetId);
+        return hasContent ? overview : null;
+    }
+
+    private async Task<JsonDocument?> TryAccountGetOptionalAsync(
+        DashenCredential cred,
+        string relativePath,
+        IReadOnlyDictionary<string, string> extraParams,
+        CancellationToken ct)
+    {
+        try
+        {
+            return await SendAccountGetJsonAsync(cred, relativePath, extraParams, ct);
+        }
+        catch (DashenApiException ex) when (ex.StatusCode is not (401 or 403 or 429))
+        {
+            return null;
+        }
+    }
+
+    public Task<DashenFriendsResponse> QueryFriendsAsync(
+        DashenCredential cred,
+        string? gameMode,
+        string? season,
+        CancellationToken ct) =>
+        QueryFriendsAsync(cred, gameMode, season, "match_cnt", ct);
+
+    public async Task<DashenFriendsResponse> QueryFriendsAsync(
+        DashenCredential cred,
+        string? gameMode,
+        string? season,
+        string? sortKey,
+        CancellationToken ct)
+    {
+        var modeParam = string.Equals(gameMode?.Trim(), "leisure", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(NormalizeGameMode(gameMode), "leisure", StringComparison.OrdinalIgnoreCase)
+            ? "LeisurePreset"
+            : "SportPreset";
+        var normSortKey = (sortKey ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "win_ratio" => "win_ratio",
+            "match_time" => "match_time",
+            "max_winning_streak" => "max_winning_streak",
+            _ => "match_cnt"
+        };
+        var hasExplicitSeason = int.TryParse(season?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var sVal) && sVal > 0;
+        var seasonsToProbe = hasExplicitSeason ? new[] { sVal } : new[] { 24, 25, 23 };
+        var cacheKey = $"{cred.RoleId}|{modeParam}|{(hasExplicitSeason ? sVal.ToString(CultureInfo.InvariantCulture) : "auto")}|{normSortKey}";
+
+        if (_friendsCache.TryGetValue(cacheKey, out var cached) && cached.ExpiresUtc > DateTime.UtcNow)
+            return CloneFriendsResponse(cached.Value, fromCache: true);
+
+        DashenFriendsResponse? lastResponse = null;
+        foreach (var seasonInt in seasonsToProbe)
+        {
+            var seasonCacheKey = $"{cred.RoleId}|{modeParam}|{seasonInt}|{normSortKey}";
+            if (_friendsCache.TryGetValue(seasonCacheKey, out var sCached) && sCached.ExpiresUtc > DateTime.UtcNow)
+            {
+                if (sCached.Value.Friends.Count > 0 || hasExplicitSeason)
+                {
+                    _friendsCache[cacheKey] = (sCached.ExpiresUtc, sCached.Value);
+                    return CloneFriendsResponse(sCached.Value, fromCache: true);
+                }
+                lastResponse = sCached.Value;
+                continue;
+            }
+
+            using var doc = await SendAccountGetJsonAsync(
+                cred,
+                "getFriendModule",
+                new Dictionary<string, string>
+                {
+                    ["season"] = seasonInt.ToString(CultureInfo.InvariantCulture),
+                    ["mode"] = modeParam,
+                    ["page"] = "1",
+                    ["size"] = "30",
+                    ["sortKey"] = normSortKey,
+                    ["sortType"] = "0"
+                },
+                ct);
+
+            var friends = ParseFriendsFromPayload(doc.RootElement, cred.RoleId);
+            var awards = ParseFriendAwards(doc.RootElement);
+            if (friends.Count == 0)
+            {
+                using var bbDoc = await SendAccountGetJsonAsync(
+                    cred,
+                    "bnFriend/getBillboard",
+                    new Dictionary<string, string>
+                    {
+                        ["season"] = seasonInt.ToString(CultureInfo.InvariantCulture),
+                        ["mode"] = modeParam
+                    },
+                    ct);
+                friends = ParseFriendsFromPayload(bbDoc.RootElement, cred.RoleId);
+                if (awards.Count == 0)
+                    awards = ParseFriendAwards(bbDoc.RootElement);
+
+                if (friends.Count == 0 && string.Equals(modeParam, "SportPreset", StringComparison.Ordinal))
+                {
+                    using var bbLeisureDoc = await SendAccountGetJsonAsync(
+                        cred,
+                        "bnFriend/getBillboard",
+                        new Dictionary<string, string>
+                        {
+                            ["season"] = seasonInt.ToString(CultureInfo.InvariantCulture),
+                            ["mode"] = "LeisurePreset"
+                        },
+                        ct);
+                    friends = ParseFriendsFromPayload(bbLeisureDoc.RootElement, cred.RoleId);
+                    if (awards.Count == 0)
+                        awards = ParseFriendAwards(bbLeisureDoc.RootElement);
+                }
+            }
+
+            var response = new DashenFriendsResponse
+            {
+                Season = seasonInt,
+                Mode = modeParam,
+                SortKey = normSortKey,
+                FromCache = false,
+                Friends = friends,
+                Awards = awards
+            };
+            _friendsCache[seasonCacheKey] = (DateTime.UtcNow.Add(MemoryCacheTtl), response);
+            lastResponse = response;
+            if (friends.Count > 0)
+            {
+                _friendsCache[cacheKey] = (DateTime.UtcNow.Add(MemoryCacheTtl), response);
+                return response;
+            }
+        }
+
+        lastResponse ??= new DashenFriendsResponse
+        {
+            Season = seasonsToProbe[0],
+            Mode = modeParam,
+            SortKey = normSortKey,
+            FromCache = false,
+            Friends = new List<DashenFriendDto>(),
+            Awards = new List<DashenFriendAwardDto>()
+        };
+        _friendsCache[cacheKey] = (DateTime.UtcNow.Add(MemoryCacheTtl), lastResponse);
+        return lastResponse;
+    }
+
+    public Task<JsonDocument> QueryShareReportAsync(
+        DashenCredential cred,
+        string gameMode,
+        CancellationToken ct,
+        string roleType = "preset")
+    {
+        var normMode = NormalizeGameMode(gameMode);
+        return SendAccountGetJsonAsync(
+            cred,
+            "share/getReport",
+            new Dictionary<string, string>
+            {
+                ["gameMode"] = normMode,
+                ["roleType"] = string.IsNullOrWhiteSpace(roleType) ? "preset" : roleType.Trim(),
+                ["timeType"] = "sevenDays"
+            },
+            ct);
+    }
+
+    public async Task<DashenShareReportResponse> QueryShareReportAsync(
+        DashenCredential cred,
+        string? gameMode,
+        string? roleType,
+        string? timeType,
+        CancellationToken ct)
+    {
+        var normMode = NormalizeGameMode(gameMode);
+        var normRoleType = string.Equals(roleType?.Trim(), "open", StringComparison.OrdinalIgnoreCase)
+            ? "open"
+            : "preset";
+        var normTimeType = string.Equals(timeType?.Trim(), "today", StringComparison.OrdinalIgnoreCase)
+            ? "today"
+            : "sevenDays";
+
+        var cacheKey = $"{cred.RoleId}|{normMode}|{normRoleType}|{normTimeType}";
+        if (_shareReportCache.TryGetValue(cacheKey, out var cached) && cached.ExpiresUtc > DateTime.UtcNow)
+            return CloneShareReport(cached.Value, fromCache: true);
+
+        try
+        {
+            using var doc = await SendAccountGetJsonAsync(
+                cred,
+                "share/getReport",
+                new Dictionary<string, string>
+                {
+                    ["gameMode"] = normMode,
+                    ["roleType"] = normRoleType,
+                    ["timeType"] = normTimeType
+                },
+                ct);
+
+            var parsed = ParseShareReport(doc.RootElement, normMode, normRoleType, normTimeType);
+            _shareReportCache[cacheKey] = (DateTime.UtcNow.Add(MemoryCacheTtl), parsed);
+            return parsed;
+        }
+        catch (DashenApiException ex) when (ex.StatusCode == 404)
+        {
+            return new DashenShareReportResponse
+            {
+                GameMode = normMode,
+                RoleType = normRoleType,
+                TimeType = normTimeType,
+                FromCache = false,
+                Notice = $"当前筛选条件暂无战报数据（{ex.Message}）。"
+            };
+        }
+    }
+
+    public async Task<DashenHeroBillboardResponse> QueryHeroBillboardAsync(
+        DashenCredential cred,
+        string? customerToken,
+        CancellationToken ct)
+    {
+        var tok = (customerToken ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(tok))
+            tok = (cred.SelfCustomerToken ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(tok) &&
+            !string.IsNullOrWhiteSpace(cred.RoleId) &&
+            _selfCustomerTokenCache.TryGetValue(cred.RoleId, out var cachedSelfTok) &&
+            !string.IsNullOrWhiteSpace(cachedSelfTok))
+        {
+            tok = cachedSelfTok.Trim();
+        }
+
+        if (string.IsNullOrWhiteSpace(tok))
+        {
+            return new DashenHeroBillboardResponse
+            {
+                CustomerToken = string.Empty,
+                FromCache = false,
+                Notice = "尚未获取到该玩家的公开查询令牌（customerToken），请先查询一次个人战绩或从国服好友 / 同局玩家进入英雄榜。"
+            };
+        }
+
+        var cacheKey = $"{cred.RoleId}|{tok}";
+        if (_heroBillboardCache.TryGetValue(cacheKey, out var cached) && cached.ExpiresUtc > DateTime.UtcNow)
+            return CloneHeroBillboard(cached.Value, fromCache: true);
+
+        try
+        {
+            var url = $"{ApiRoot}/billboard/customGetUserHeroBillboard?token={Uri.EscapeDataString(tok)}";
+            var raw = await SendRawGetAsync(cred, url, ct);
+            using var doc = JsonDocument.Parse(raw);
+            var parsed = ParseHeroBillboard(doc.RootElement, tok);
+            _heroBillboardCache[cacheKey] = (DateTime.UtcNow.Add(MemoryCacheTtl), parsed);
+            return parsed;
+        }
+        catch (DashenApiException ex) when (ex.StatusCode == 404)
+        {
+            return new DashenHeroBillboardResponse
+            {
+                CustomerToken = tok,
+                FromCache = false,
+                Notice = $"该玩家暂无英雄榜上榜记录（{ex.Message}）。"
+            };
+        }
+    }
+
+    public async Task<DashenProvinceRankResponse> QueryProvinceRankAsync(
+        DashenCredential cred,
+        string? roleType,
+        string? province,
+        CancellationToken ct)
+    {
+        var normRoleType = string.Equals(roleType?.Trim(), "open", StringComparison.OrdinalIgnoreCase)
+            ? "open"
+            : "preset";
+        var trimmedProv = (province ?? string.Empty).Trim();
+        var isNational = string.IsNullOrEmpty(trimmedProv) || string.Equals(trimmedProv, "全国", StringComparison.Ordinal);
+        var displayProvince = isNational ? "全国" : trimmedProv;
+
+        var cacheKey = $"{cred.RoleId}|{normRoleType}|{displayProvince}";
+        if (_provinceRankCache.TryGetValue(cacheKey, out var cached) && cached.ExpiresUtc > DateTime.UtcNow)
+            return CloneProvinceRank(cached.Value, fromCache: true);
+
+        var query = new Dictionary<string, string>
+        {
+            ["roleType"] = normRoleType
+        };
+        if (!isNational)
+            query["province"] = trimmedProv;
+
+        try
+        {
+            using var doc = await SendAccountGetJsonAsync(cred, "queryProvinceRank", query, ct);
+            var parsed = ParseProvinceRank(doc.RootElement, displayProvince, normRoleType);
+            _provinceRankCache[cacheKey] = (DateTime.UtcNow.Add(MemoryCacheTtl), parsed);
+            return parsed;
+        }
+        catch (DashenApiException ex) when (ex.StatusCode == 404)
+        {
+            return new DashenProvinceRankResponse
+            {
+                Province = displayProvince,
+                RoleType = normRoleType,
+                FromCache = false,
+                Notice = $"当前筛选条件暂无省榜数据（{ex.Message}）。"
+            };
+        }
+    }
+
+    private Task<JsonDocument> SearchBnetAccountAsync(DashenCredential cred, string battleTag, CancellationToken ct)
+    {
+        object roleIdVal = long.TryParse(cred.RoleId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var roleIdLong)
+            ? roleIdLong
+            : cred.RoleId;
+        var body = new
+        {
+            token = cred.Token,
+            roleId = roleIdVal,
+            dts = cred.Dts > 0 ? cred.Dts : 2026,
+            server = cred.Server > 0 ? cred.Server : 1,
+            name = battleTag
+        };
+        return SendPostJsonAsync(cred, $"{ApiRoot}/searchBnetAccount", body, ct);
+    }
+
+    private Task<JsonDocument> QueryCardAsync(DashenCredential cred, string customerToken, CancellationToken ct) =>
+        SendGetJsonAsync(cred, $"{ApiRoot}/customer/queryCard?token={Uri.EscapeDataString(customerToken)}", ct);
+
+    private Task<JsonDocument> QueryCountInfoAsync(
+        DashenCredential cred,
+        string customerToken,
+        string mode,
+        string season,
+        CancellationToken ct)
+    {
+        var seasonSuffix = !string.IsNullOrEmpty(season) ? $"&season={Uri.EscapeDataString(season)}" : string.Empty;
+        var tok = Uri.EscapeDataString(customerToken);
+        var url = $"{ApiRoot}/customer/queryCountInfo?gameMode={Uri.EscapeDataString(mode)}&token={tok}{seasonSuffix}";
+        return SendGetJsonAsync(cred, url, ct);
+    }
+
+    private Task<JsonDocument> QueryMatchListAsync(
+        DashenCredential cred,
+        string customerToken,
+        string mode,
+        int page,
+        string season,
+        CancellationToken ct)
+    {
+        var seasonSuffix = !string.IsNullOrEmpty(season) ? $"&season={Uri.EscapeDataString(season)}" : string.Empty;
+        var tok = Uri.EscapeDataString(customerToken);
+        var url = $"{ApiRoot}/customer/queryMatchList?token={tok}&gameMode={Uri.EscapeDataString(mode)}&page={page}{seasonSuffix}";
+        return SendGetJsonAsync(cred, url, ct);
+    }
+
+    private async Task<JsonDocument> SendAccountGetJsonAsync(
+        DashenCredential cred,
+        string relativePath,
+        IReadOnlyDictionary<string, string>? extraParams,
+        CancellationToken ct)
+    {
+        var queryParts = new List<string>();
+        if (extraParams != null)
+        {
+            foreach (var kv in extraParams)
+            {
+                if (!string.IsNullOrEmpty(kv.Key))
+                    queryParts.Add($"{Uri.EscapeDataString(kv.Key)}={Uri.EscapeDataString(kv.Value ?? string.Empty)}");
+            }
+        }
+        var serverStr = (cred.Server > 0 ? cred.Server : 1).ToString(CultureInfo.InvariantCulture);
+        var dtsStr = (cred.Dts > 0 ? cred.Dts : 2026).ToString(CultureInfo.InvariantCulture);
+        queryParts.Add($"server={Uri.EscapeDataString(serverStr)}");
+        queryParts.Add($"dts={Uri.EscapeDataString(dtsStr)}");
+        queryParts.Add($"roleId={Uri.EscapeDataString(cred.RoleId ?? string.Empty)}");
+        queryParts.Add($"token={Uri.EscapeDataString(cred.Token ?? string.Empty)}");
+
+        var url = $"{ApiRoot}/{relativePath.TrimStart('/')}?{string.Join("&", queryParts)}";
+        return await SendGetJsonAsync(cred, url, ct);
+    }
+
+    private async Task<JsonDocument> SendGetJsonAsync(DashenCredential cred, string url, CancellationToken ct) =>
+        JsonDocument.Parse(await SendRawGetAsync(cred, url, ct));
+
+    private async Task<JsonDocument> SendPostJsonAsync(DashenCredential cred, string url, object body, CancellationToken ct) =>
+        JsonDocument.Parse(await SendRawPostAsync(cred, url, JsonSerializer.Serialize(body), ct));
+
+    public Task<string> SendRawGetAsync(DashenCredential cred, string url, CancellationToken ct) =>
+        SendCoreAsync(cred, () => new HttpRequestMessage(HttpMethod.Get, url), ct);
+
+    public Task<string> SendRawPostAsync(DashenCredential cred, string url, string jsonBody, CancellationToken ct) =>
+        SendCoreAsync(cred, () =>
+        {
+            var content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
+            content.Headers.ContentType = MediaTypeHeaderValue.Parse("application/json;charset=UTF-8");
+            return new HttpRequestMessage(HttpMethod.Post, url) { Content = content };
+        }, ct);
+
+    private async Task<string> SendCoreAsync(DashenCredential cred, Func<HttpRequestMessage> reqFactory, CancellationToken ct)
+    {
+        if (cred == null || string.IsNullOrWhiteSpace(cred.Token) || string.IsNullOrWhiteSpace(cred.RoleId))
+            throw new DashenApiException("尚未登录网易大神账号。", 401);
+
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var now = DateTime.UtcNow;
+            bool blocked403;
+            DateTime retryAfterUtc;
+            lock (_guardLock)
+            {
+                blocked403 = _blocked403;
+                retryAfterUtc = _retryAfterUtc;
+            }
+
+            if (blocked403)
+                throw new DashenApiException("网易大神接口已触发风控限制 (403)，本次运行已暂停请求以保护账号。", 403);
+
+            if (retryAfterUtc > now)
+            {
+                var rem = (int)Math.Ceiling((retryAfterUtc - now).TotalSeconds);
+                throw new DashenApiException($"请求过于频繁 (429)，请在 {rem} 秒后重试。", 429);
+            }
+
+            var elapsed = now - _lastFinishedUtc;
+            if (elapsed < MinInterval)
+                await Task.Delay(MinInterval - elapsed, ct);
+
+            using var req = reqFactory();
+            ApplyRequiredHeaders(req, cred);
+
+            using var resp = await _http.SendAsync(req, ct);
+            var raw = await resp.Content.ReadAsStringAsync(ct);
+
+            if (resp.StatusCode == HttpStatusCode.Forbidden)
+            {
+                lock (_guardLock) _blocked403 = true;
+                throw new DashenApiException("网易大神返回 403 风控限制，已锁定请求（不自动重试）。", 403);
+            }
+            if (resp.StatusCode == HttpStatusCode.TooManyRequests)
+            {
+                var sec = ParseRetryAfterSeconds(resp.Headers.RetryAfter);
+                lock (_guardLock) _retryAfterUtc = DateTime.UtcNow.AddSeconds(sec);
+                throw new DashenApiException($"网易大神限流 (429)，请在 {sec} 秒后重试。", 429);
+            }
+            if (resp.StatusCode == HttpStatusCode.Unauthorized)
+                throw new DashenApiException("网易大神凭证已失效 (401)，请重新登录。", 401);
+            if (!resp.IsSuccessStatusCode)
+                throw new DashenApiException($"网易大神接口返回 HTTP {(int)resp.StatusCode}", (int)resp.StatusCode >= 500 ? 502 : (int)resp.StatusCode);
+
+            ValidateJsonEnvelope(raw, resp.Headers.RetryAfter);
+            return raw;
+        }
+        catch (DashenApiException)
+        {
+            throw;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            throw new DashenApiException($"请求网易大神接口失败：{ex.Message}", 502);
+        }
+        finally
+        {
+            _lastFinishedUtc = DateTime.UtcNow;
+            _gate.Release();
+        }
+    }
+
+    private static void ApplyRequiredHeaders(HttpRequestMessage req, DashenCredential cred)
+    {
+        req.Headers.TryAddWithoutValidation("GL-Bigdata-Auth-Token", cred.Token);
+        if (cred.Dts > 0)
+            req.Headers.TryAddWithoutValidation("GL-Bigdata-Dts", cred.Dts.ToString(CultureInfo.InvariantCulture));
+        else
+            req.Headers.TryAddWithoutValidation("GL-Bigdata-Dts", "2026");
+        req.Headers.TryAddWithoutValidation("GL-Bigdata-Role-Id", cred.RoleId);
+        req.Headers.TryAddWithoutValidation("GL-Bigdata-Server", (cred.Server > 0 ? cred.Server : 1).ToString(CultureInfo.InvariantCulture));
+        req.Headers.TryAddWithoutValidation("GL-ClientType", ClientType);
+        req.Headers.TryAddWithoutValidation("Origin", OriginUrl);
+        req.Headers.TryAddWithoutValidation("Referer", RefererUrl);
+        req.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
+        req.Headers.TryAddWithoutValidation("Accept", "application/json, text/plain, */*");
+    }
+
+    private static int ParseRetryAfterSeconds(RetryConditionHeaderValue? header)
+    {
+        if (header?.Delta is { } delta)
+            return Math.Max(1, (int)Math.Ceiling(delta.TotalSeconds));
+        if (header?.Date is { } date)
+            return Math.Max(1, (int)Math.Ceiling((date.UtcDateTime - DateTime.UtcNow).TotalSeconds));
+        return 60;
+    }
+
+    private void ValidateJsonEnvelope(string raw, RetryConditionHeaderValue? retryHeader)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            throw new DashenApiException("网易大神接口返回空响应。", 502);
+
+        using var doc = JsonDocument.Parse(raw);
+        var root = doc.RootElement;
+        if (root.ValueKind != JsonValueKind.Object) return;
+
+        if (TryGetInt(root, out var code, "code", "status") && code != 200 && code != 0)
+        {
+            var msg = GetStr(root, "msg", "message", "errmsg") ?? $"接口错误码 {code}";
+            if (code == 403)
+            {
+                lock (_guardLock) _blocked403 = true;
+                throw new DashenApiException($"网易大神风控拦截 (403)：{msg}", 403);
+            }
+            if (code == 429)
+            {
+                var sec = ParseRetryAfterSeconds(retryHeader);
+                lock (_guardLock) _retryAfterUtc = DateTime.UtcNow.AddSeconds(sec);
+                throw new DashenApiException($"网易大神限流 (429)：{msg}（请在 {sec} 秒后重试）", 429);
+            }
+            if (code == 401)
+                throw new DashenApiException($"网易大神登录凭证已过期 (401)：{msg}", 401);
+            if (code == 404)
+                throw new DashenApiException(msg, 404);
+            throw new DashenApiException(msg, code == 400 ? 400 : 502);
+        }
+    }
+
+    private static string ExtractCustomerToken(JsonElement root, string? battleTag = null)
+    {
+        var payload = UnwrapPayload(root);
+        if (payload == null) return string.Empty;
+        var el = payload.Value;
+
+        if (el.ValueKind == JsonValueKind.Array)
+        {
+            JsonElement? first = null;
+            foreach (var item in el.EnumerateArray())
+            {
+                first ??= item;
+                var tag = GetStr(item, "battleTag", "bnetTag", "name", "roleName");
+                if (!string.IsNullOrWhiteSpace(battleTag) &&
+                    string.Equals(tag, battleTag, StringComparison.OrdinalIgnoreCase))
+                {
+                    var matched = GetStr(item, "customerToken", "customer_token", "token", "userToken");
+                    if (!string.IsNullOrWhiteSpace(matched)) return matched;
+                }
+            }
+            if (first.HasValue) el = first.Value;
+        }
+
+        return GetStr(el, "customerToken", "customer_token", "token", "userToken") ?? string.Empty;
+    }
+
+    public static DashenPlayerOverview ParsePlayerOverview(
+        string battleTag,
+        string customerToken,
+        string gameMode,
+        string? season,
+        JsonElement? cardRoot,
+        JsonElement? countRoot,
+        JsonElement? listRoot)
+    {
+        var normMode = NormalizeGameMode(gameMode);
+        var overview = new DashenPlayerOverview
+        {
+            BattleTag = battleTag,
+            CustomerToken = customerToken,
+            Season = NormalizeSeason(season),
+            GameMode = normMode
+        };
+
+        var card = UnwrapPayload(cardRoot);
+        if (card is { ValueKind: JsonValueKind.Object } c)
+        {
+            var cardTag = GetStr(c, "battleTag", "bnetTag", "name", "nickName", "roleName");
+            if (string.IsNullOrWhiteSpace(overview.BattleTag) && !string.IsNullOrWhiteSpace(cardTag))
+                overview.BattleTag = cardTag.Trim();
+            overview.BnetId = GetStr(c, "bnetId", "bnet_id", "battleNetId", "accountId", "uid") ?? string.Empty;
+            var cardTok = GetStr(c, "customerToken", "customer_token", "token");
+            if (string.IsNullOrWhiteSpace(overview.CustomerToken) && !string.IsNullOrWhiteSpace(cardTok))
+                overview.CustomerToken = cardTok;
+            overview.IconUrl = GetStr(c, "iconUrl", "avatar", "portrait", "headUrl", "icon", "playerIcon", "avatarUrl") ?? string.Empty;
+            overview.Title = GetStr(c, "title", "namecard", "playerTitle", "titleName", "titleText") ?? string.Empty;
+            overview.Level = GetStr(c, "level", "endorsementLevel", "rankLevel", "battlePassLevel", "gameLevel") ?? string.Empty;
+            overview.GameTimeText = FormatGameTime(c);
+        }
+
+        var count = UnwrapPayload(countRoot);
+        var seenMatchKeys = new HashSet<string>(StringComparer.Ordinal);
+        if (count.HasValue)
+        {
+            if (count.Value.ValueKind == JsonValueKind.Object)
+            {
+                if (string.IsNullOrEmpty(overview.GameTimeText))
+                    overview.GameTimeText = FormatGameTime(count.Value);
+                if (string.IsNullOrEmpty(overview.BnetId))
+                    overview.BnetId = GetStr(count.Value, "bnetId", "bnet_id", "battleNetId") ?? string.Empty;
+            }
+            ParseRoleRanksInto(count.Value, overview.RoleRanks);
+            ParseHeroStatsInto(count.Value, overview.HeroStats);
+            ParseOverviewEnrichments(count.Value, overview);
+            ParseMatchListInto(count.Value, overview, seenMatchKeys, updateHasMore: false);
+        }
+
+        var listPayload = UnwrapPayload(listRoot);
+        if (listPayload.HasValue)
+            ParseMatchListInto(listPayload.Value, overview, seenMatchKeys, updateHasMore: true);
+
+        SortMatchesDesc(overview.Matches);
+        return overview;
+    }
+
+    public static DashenMatchDetailResponse ParseMatchDetail(
+        string matchId,
+        JsonElement root,
+        string? fallbackGameMode = null,
+        string? selfCustomerToken = null)
+    {
+        var normMode = NormalizeGameMode(fallbackGameMode);
+        var detail = new DashenMatchDetailResponse
+        {
+            MatchId = matchId,
+            GameMode = normMode,
+            GameModeZh = GameModeToZh(normMode)
+        };
+
+        using var extractedDoc = ExtractMatchDetailRoot(root);
+        if (extractedDoc == null)
+            return detail;
+        var obj = extractedDoc.RootElement;
+        if (obj.ValueKind != JsonValueKind.Object)
+            return detail;
+
+        detail.MapName = ResolveMapName(obj);
+        var modeStr = GetStr(obj, "gameMode", "modeName", "mode");
+        if (!string.IsNullOrWhiteSpace(modeStr))
+        {
+            detail.GameMode = NormalizeGameMode(modeStr);
+            detail.GameModeZh = GetStr(obj, "gameModeZh", "modeZh") ?? TranslateGameModeZh(modeStr, detail.GameMode);
+        }
+        else
+        {
+            var explicitZh = GetStr(obj, "gameModeZh", "modeZh");
+            if (!string.IsNullOrWhiteSpace(explicitZh)) detail.GameModeZh = explicitZh;
+        }
+
+        var (_, resText) = NormalizeResult(obj);
+        detail.ResultText = GetStr(obj, "resultText") ?? resText;
+        detail.TeamScore = GetInt(obj, "teamScore", "myScore", "ourScore", "allyScore", "selfScore", "score1");
+        detail.OpponentScore = GetInt(obj, "opponentScore", "enemyScore", "rivalScore", "otherScore", "score2");
+        detail.BeginTs = NormalizeTimestamp(GetLong(obj, "beginTs", "startTime", "beginTime", "timestamp", "createTime", "ts"));
+        detail.DurationSec = GetInt(obj, "gameTimeSec", "durationSec", "duration", "gameTime", "costTime");
+
+        ExtractBanHeroes(obj, detail.TeamBanHeroes, "teamBanHeroGuids", "allyBanHeroGuids", "selfBanHeroGuids");
+        ExtractBanHeroes(obj, detail.EnemyBanHeroes, "enemyBanHeroGuids", "opponentBanHeroGuids");
+        ExtractSelfHeroSwaps(obj, detail.SelfHeroSwaps);
+
+        ExtractMatchTeams(obj, detail, selfCustomerToken);
+
+        if (detail.Allies.Count == 0 && detail.Enemies.Count == 0 &&
+            TryGetArray(obj, out var rounds, "roundCountList", "rounds"))
+        {
+            foreach (var round in rounds.EnumerateArray())
+            {
+                if (round.ValueKind != JsonValueKind.Object) continue;
+                if (detail.TeamScore == 0 && detail.OpponentScore == 0)
+                {
+                    detail.TeamScore = GetInt(round, "teamScore", "myScore", "ourScore", "allyScore", "selfScore");
+                    detail.OpponentScore = GetInt(round, "opponentScore", "enemyScore", "rivalScore", "otherScore");
+                }
+                ExtractMatchTeams(round, detail, selfCustomerToken);
+                if (detail.Allies.Count > 0 || detail.Enemies.Count > 0) break;
+            }
+        }
+
+        if (detail.Allies.Count == 0 && detail.Enemies.Count == 0 &&
+            TryGetArray(obj, out var allPlayers, "players", "playerList", "members", "list"))
+        {
+            foreach (var row in allPlayers.EnumerateArray())
+            {
+                if (row.ValueKind != JsonValueKind.Object) continue;
+                var teamRaw = (GetStr(row, "team", "camp", "side") ?? string.Empty).ToLowerInvariant();
+                var isAlly = GetBool(row, "isAlly", "isOur", "sameTeam") ??
+                             (teamRaw is "ally" or "our" or "1" or "blue" or "self");
+                var team = isAlly ? "ally" : "enemy";
+                var target = isAlly ? detail.Allies : detail.Enemies;
+                target.Add(ParsePlayerDto(row, team, selfCustomerToken));
+            }
+        }
+
+        AssignPartyGroups(detail.Allies);
+        AssignPartyGroups(detail.Enemies);
+
+        detail.RankRangeText = GetStr(obj, "rankRangeText", "rankRange", "avgRank", "tierRange") ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(detail.RankRangeText))
+            detail.RankRangeText = ComputeRankRangeText(detail.Allies, detail.Enemies);
+
+        return detail;
+    }
+
+    private static void ExtractMatchTeams(JsonElement source, DashenMatchDetailResponse detail, string? selfCustomerToken)
+    {
+        if (TryGetArray(source, out var alliesArr, "teammateList", "allies", "allyTeam", "ourTeam", "team1", "allyPlayers"))
+            ParsePlayerRowsInto(alliesArr, "ally", detail.Allies, selfCustomerToken);
+        if (TryGetArray(source, out var enemiesArr, "enemyList", "enemies", "enemyTeam", "rivalTeam", "team2", "enemyPlayers"))
+            ParsePlayerRowsInto(enemiesArr, "enemy", detail.Enemies, selfCustomerToken);
+    }
+
+    private static void ParseRoleRanksInto(JsonElement countEl, List<DashenRoleRankDto> target)
+    {
+        if (countEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in countEl.EnumerateArray())
+                TryAddRoleRank(item, null, target);
+            SortRoleRanks(target);
+            return;
+        }
+        if (countEl.ValueKind != JsonValueKind.Object) return;
+
+        if (TryGetProp(countEl, "guideCountData", out var guideEl))
+        {
+            if (guideEl.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var prop in guideEl.EnumerateObject())
+                {
+                    if (prop.Value.ValueKind == JsonValueKind.Object)
+                        TryAddRoleRank(prop.Value, prop.Name, target);
+                }
+            }
+            else if (guideEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in guideEl.EnumerateArray())
+                    TryAddRoleRank(item, null, target);
+            }
+            if (target.Count > 0)
+            {
+                SortRoleRanks(target);
+                return;
+            }
+        }
+
+        if (TryGetArray(countEl, out var arr, "roleRanks", "roleList", "ranks", "rankList", "roles", "competitiveRanks", "tierList", "list"))
+        {
+            foreach (var item in arr.EnumerateArray())
+                TryAddRoleRank(item, null, target);
+            if (target.Count > 0)
+            {
+                SortRoleRanks(target);
+                return;
+            }
+        }
+
+        foreach (var key in new[] { "972777519512029264", "972777519512029262", "972777519512029265", "tank", "damage", "offense", "support", "open" })
+        {
+            if (TryGetProp(countEl, key, out var sub) && sub.ValueKind == JsonValueKind.Object)
+                TryAddRoleRank(sub, key, target);
+        }
+        SortRoleRanks(target);
+    }
+
+    private static readonly HashSet<string> PlayerArrayKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "teammateList", "teammate_list", "enemyList", "enemy_list",
+        "players", "playerList", "teamList", "members"
+    };
+
+    private static JsonDocument? ExtractMatchDetailRoot(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object)
+            return null;
+
+        var candidates = new List<JsonElement>();
+        var stack = new Stack<JsonElement>();
+        stack.Push(root);
+        while (stack.Count > 0 && candidates.Count < 5000)
+        {
+            var cur = stack.Pop();
+            if (cur.ValueKind == JsonValueKind.Object)
+            {
+                candidates.Add(cur);
+                foreach (var prop in cur.EnumerateObject())
+                {
+                    if (PlayerArrayKeys.Contains(prop.Name)) continue;
+                    if (prop.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+                        stack.Push(prop.Value);
+                }
+            }
+            else if (cur.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in cur.EnumerateArray())
+                {
+                    if (item.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+                        stack.Push(item);
+                }
+            }
+        }
+
+        static int ScoreNode(JsonElement el)
+        {
+            if (el.ValueKind != JsonValueKind.Object) return 0;
+            var score = 0;
+            if (TryGetArray(el, out var tm, "teammateList")) score += 50 + tm.GetArrayLength();
+            if (TryGetArray(el, out var en, "enemyList")) score += 50 + en.GetArrayLength();
+            if (TryGetArray(el, out var rd, "roundCountList")) score += 60 + rd.GetArrayLength();
+            if (TryGetProp(el, "totalCount", out var tc) && tc.ValueKind == JsonValueKind.Object) score += 20;
+            if (TryGetArray(el, out var hl, "heroList")) score += 12 + hl.GetArrayLength();
+            if (TryGetProp(el, "matchRet", out _)) score += 8;
+            if (TryGetProp(el, "mapGuid", out _)) score += 6;
+            if (TryGetProp(el, "teamScore", out _)) score += 4;
+            return score;
+        }
+
+        var unwrapped = UnwrapPayload(root);
+        var best = unwrapped is { ValueKind: JsonValueKind.Object } u ? u : root;
+        var bestScore = ScoreNode(best);
+        foreach (var cand in candidates)
+        {
+            var s = ScoreNode(cand);
+            if (s > bestScore)
+            {
+                best = cand;
+                bestScore = s;
+            }
+        }
+
+        var merged = new JsonObject();
+        static void MergeInto(JsonObject dst, JsonElement src)
+        {
+            if (src.ValueKind != JsonValueKind.Object) return;
+            foreach (var prop in src.EnumerateObject())
+                dst[prop.Name] = JsonNode.Parse(prop.Value.GetRawText());
+        }
+
+        MergeInto(merged, root);
+        if (unwrapped is { ValueKind: JsonValueKind.Object } uObj)
+            MergeInto(merged, uObj);
+        MergeInto(merged, best);
+
+        foreach (var (canonical, aliases) in new[]
+                 {
+                     ("teammateList", new[] { "teammateList", "teammate_list" }),
+                     ("enemyList", new[] { "enemyList", "enemy_list" }),
+                     ("roundCountList", new[] { "roundCountList", "round_count_list" }),
+                     ("totalCount", new[] { "totalCount", "total_count" }),
+                     ("nameMap", new[] { "nameMap", "name_map" })
+                 })
+        {
+            if (merged.ContainsKey(canonical)) continue;
+            foreach (var cand in candidates)
+            {
+                if (TryGetProp(cand, aliases[0], out var found) ||
+                    (aliases.Length > 1 && TryGetProp(cand, aliases[1], out found)))
+                {
+                    if (found.ValueKind is JsonValueKind.Array or JsonValueKind.Object)
+                    {
+                        merged[canonical] = JsonNode.Parse(found.GetRawText());
+                        break;
+                    }
+                }
+            }
+        }
+
+        return JsonDocument.Parse(merged.ToJsonString());
+    }
+
+    private static void TryAddRoleRank(JsonElement item, string? keyHint, List<DashenRoleRankDto> target)
+    {
+        if (item.ValueKind != JsonValueKind.Object) return;
+        using var enumerator = item.EnumerateObject();
+        if (!enumerator.MoveNext()) return;
+
+        var rawRole = GetStr(item, "roleType", "roleKey", "roleGuid", "guideId", "roleId", "roleName", "role", "position", "name", "job") ?? keyHint;
+        var (roleKey, roleName, _) = ResolveRoleInfo(rawRole);
+        if (string.IsNullOrEmpty(roleKey) && !string.IsNullOrEmpty(keyHint))
+            (roleKey, roleName, _) = ResolveRoleInfo(keyHint);
+        if (string.IsNullOrEmpty(roleName)) return;
+
+        var wins = GetInt(item, "winSum", "wins", "winCount", "win", "winNum");
+        var losses = GetInt(item, "loseSum", "losses", "lossCount", "lose", "loseCount", "lossNum");
+        var games = GetInt(item, "matchSum", "matchCount", "games", "gameCount", "totalGames", "total", "playCount");
+        if (games == 0 && wins + losses > 0) games = wins + losses;
+
+        var (currentRank, isRanked) = ExtractFormattedRank(
+            item,
+            defaultUnranked: "未定级",
+            "lastRankInfo", "curRankInfo", "rankInfo", "currentRank", "rank", "tier", "rankText", "curRank");
+
+        var (peakRank, _) = ExtractFormattedRank(
+            item,
+            defaultUnranked: "无",
+            "maxRankInfo", "peakRankInfo", "bestRankInfo", "highestRankInfo", "peakRank", "maxRank", "bestRank", "highestRank", "topRank");
+
+        TryGetRateDouble(item, new[] { "winRate", "winRatio", "winningRate", "rate" }, out var rawRate, out var hadPercent);
+        var rate = NormalizePercentRate(rawRate, wins, games, hadPercent);
+
+        if (wins == 0 && losses == 0 && games > 0 && rate > 0)
+        {
+            wins = (int)Math.Round(games * rate / 100.0, MidpointRounding.AwayFromZero);
+            losses = Math.Max(0, games - wins);
+        }
+
+        var kda = Math.Round(GetDouble(item, "kda", "kdaRatio"), 2);
+        if (kda == 0)
+        {
+            var k = GetDouble(item, "kill", "kills", "aveKill");
+            var a = GetDouble(item, "assist", "assists", "aveAssist");
+            var d = GetDouble(item, "death", "deaths", "aveDeath");
+            if (d > 0 && (k > 0 || a > 0))
+                kda = Math.Round((k + a) / d, 2);
+        }
+
+        target.Add(new DashenRoleRankDto
+        {
+            RoleKey = roleKey,
+            RoleName = roleName,
+            CurrentRank = currentRank,
+            PeakRank = peakRank,
+            IsRanked = isRanked,
+            Games = games,
+            Wins = wins,
+            Losses = losses,
+            WinRate = rate,
+            Kda = kda,
+            MaxWinStreak = GetInt(item, "maxWinningStreak", "maxWinStreak", "winStreak", "longestWinStreak"),
+            CoreCount = GetInt(item, "coreCount", "mvpCount", "bestCount", "mvpSum")
+        });
+    }
+
+    private static void ParseOverviewEnrichments(JsonElement countEl, DashenPlayerOverview overview)
+    {
+        if (countEl.ValueKind != JsonValueKind.Object) return;
+
+        // 1. Summary (presetsSummaryData preferred, fallback openSummaryData)
+        JsonElement summaryEl = default;
+        string? queueSource = null;
+        if (TryGetProp(countEl, "presetsSummaryData", out var psd) && psd.ValueKind == JsonValueKind.Object)
+        {
+            summaryEl = psd;
+            queueSource = "preset";
+        }
+        else if (TryGetProp(countEl, "openSummaryData", out var osd) && osd.ValueKind == JsonValueKind.Object)
+        {
+            summaryEl = osd;
+            queueSource = "open";
+        }
+
+        if (queueSource != null)
+        {
+            var sMatchSum = GetInt(summaryEl, "matchSum", "matchCount", "games");
+            var sWinSum = GetInt(summaryEl, "matchWinSum", "winSum", "winCount", "wins");
+            var sLossSum = GetInt(summaryEl, "matchLossSum", "loseSum", "lossCount", "losses");
+            if (sMatchSum == 0 && sWinSum + sLossSum > 0) sMatchSum = sWinSum + sLossSum;
+
+            TryGetRateDouble(summaryEl, new[] { "winRate", "winRatio", "winningRate" }, out var sRawRate, out var sHadPercent);
+            var sRate = NormalizePercentRate(sRawRate, sWinSum, sMatchSum, sHadPercent);
+
+            var summary = new DashenSeasonSummaryDto
+            {
+                QueueSource = queueSource,
+                MatchSum = sMatchSum,
+                WinSum = sWinSum,
+                LossSum = sLossSum,
+                WinRate = sRate,
+                AveKill = Math.Round(GetDouble(summaryEl, "aveKill", "kill"), 2),
+                AveAssist = Math.Round(GetDouble(summaryEl, "aveAssist", "assist"), 2),
+                AveDeath = Math.Round(GetDouble(summaryEl, "aveDeath", "death"), 2),
+                AveHeroDamage = Math.Round(GetDouble(summaryEl, "aveHeroDamage", "aveDamage", "damage"), 1),
+                AveCure = Math.Round(GetDouble(summaryEl, "aveCure", "aveHealing", "cure"), 1),
+                AveResistDamage = Math.Round(GetDouble(summaryEl, "aveResistDamage", "resistDamage"), 1),
+                AveFinalHit = Math.Round(GetDouble(summaryEl, "aveFinalHit", "finalHit"), 2)
+            };
+
+            if (TryGetProp(summaryEl, "serverMapCountData", out var srv) && srv.ValueKind == JsonValueKind.Object)
+            {
+                summary.ServerKill = Math.Round(GetDouble(srv, "kill", "aveKill"), 2);
+                summary.ServerDeath = Math.Round(GetDouble(srv, "death", "aveDeath"), 2);
+                summary.ServerDamage = Math.Round(GetDouble(srv, "damage", "heroDamage", "aveDamage"), 1);
+                summary.ServerCure = Math.Round(GetDouble(srv, "cure", "healing", "aveCure"), 1);
+                summary.ServerResistDamage = Math.Round(GetDouble(srv, "resistDamage", "aveResistDamage"), 1);
+                summary.MaxKill = GetInt(srv, "maxKill");
+                summary.MaxDamage = GetLong(srv, "maxDamage", "maxHeroDamage");
+                summary.MaxCure = GetLong(srv, "maxCure", "maxHealing");
+                summary.MaxResistDamage = GetLong(srv, "maxResistDamage");
+            }
+
+            overview.Summary = summary;
+        }
+
+        // 2. RecentForm (recentMatchCount)
+        if (TryGetProp(countEl, "recentMatchCount", out var rmc) && rmc.ValueKind == JsonValueKind.Object)
+        {
+            var rRoleRaw = GetStr(rmc, "roleType", "roleName", "role", "position");
+            var (_, rRoleName, _) = ResolveRoleInfo(rRoleRaw);
+            TryGetRateDouble(rmc, new[] { "winRate", "winRatio", "winningRate" }, out var rRawRate, out var rHadPercent);
+            var rRate = NormalizePercentRate(rRawRate, 0, 0, rHadPercent);
+
+            overview.RecentForm = new DashenRecentFormDto
+            {
+                RoleName = rRoleName,
+                WinRate = rRate,
+                AveKill = Math.Round(GetDouble(rmc, "aveKill", "kill"), 2),
+                AveAssist = Math.Round(GetDouble(rmc, "aveAssist", "assist"), 2),
+                AveDamage = Math.Round(GetDouble(rmc, "aveDamage", "aveHeroDamage", "damage"), 1),
+                AveCure = Math.Round(GetDouble(rmc, "aveCure", "aveHealing", "cure"), 1),
+                AveResistDamage = Math.Round(GetDouble(rmc, "aveResistDamage", "resistDamage"), 1)
+            };
+        }
+
+        // 3. FrequentHeroes (frequentHeroIds)
+        if (TryGetArray(countEl, out var freqArr, "frequentHeroIds"))
+        {
+            foreach (var item in freqArr.EnumerateArray())
+            {
+                var (heroGuid, heroName, roleName) = ResolveHeroArrayItem(item);
+                if (string.IsNullOrWhiteSpace(heroName)) continue;
+                overview.FrequentHeroes.Add(new DashenFrequentHeroDto
+                {
+                    HeroGuid = heroGuid,
+                    HeroName = heroName,
+                    RoleName = roleName
+                });
+            }
+        }
+
+        // 4. ProvinceRanks (userProvinceRankList)
+        if (TryGetArray(countEl, out var provArr, "userProvinceRankList"))
+        {
+            foreach (var item in provArr.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                var (hName, _) = ResolveHeroInfo(item);
+                overview.ProvinceRanks.Add(new DashenProvinceRankDto
+                {
+                    Province = GetStr(item, "province", "provinceName") ?? string.Empty,
+                    AreaName = GetStr(item, "areaName", "cityName", "districtName") ?? string.Empty,
+                    HeroName = hName,
+                    RankNum = GetInt(item, "rankNum", "rank", "ranking"),
+                    Score = GetInt(item, "score", "heroScore", "power"),
+                    Title = GetStr(item, "title", "rankTitle", "badgeName") ?? string.Empty
+                });
+            }
+        }
+
+        // 5. SocialStats (gameAction)
+        if (TryGetProp(countEl, "gameAction", out var ga) && ga.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in ga.EnumerateObject())
+            {
+                if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetInt32(out var numVal))
+                {
+                    overview.SocialStats[prop.Name] = numVal;
+                }
+                else if (prop.Value.ValueKind == JsonValueKind.String &&
+                         int.TryParse(prop.Value.GetString()?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedVal))
+                {
+                    overview.SocialStats[prop.Name] = parsedVal;
+                }
+            }
+        }
+    }
+
+    private static void SortRoleRanks(List<DashenRoleRankDto> list)
+    {
+        if (list.Count <= 1) return;
+        list.Sort((a, b) => GetRoleSortOrder(a.RoleKey).CompareTo(GetRoleSortOrder(b.RoleKey)));
+    }
+
+    private static void ParseHeroStatsInto(JsonElement countEl, List<DashenHeroStatDto> target)
+    {
+        if (countEl.ValueKind != JsonValueKind.Object) return;
+
+        var seenHeroKeys = new HashSet<string>(
+            target.Select(h => $"{h.QueueType}|{h.HeroName}").Where(n => !string.IsNullOrWhiteSpace(n)),
+            StringComparer.OrdinalIgnoreCase);
+
+        foreach (var (listKey, queueType) in new[]
+                 {
+                     ("presetsHeroUseSummaryList", "preset"),
+                     ("v6HeroUseSummaryList", "v6"),
+                     ("openHeroUseSummaryList", "open"),
+                     ("presetsHeroList", "preset"),
+                     ("openHeroList", "open"),
+                     ("heroCountList", "all"),
+                     ("heroList", "all"),
+                     ("careerHeroStats", "all"),
+                     ("heroStats", "all"),
+                     ("heroes", "all"),
+                     ("heroData", "all")
+                 })
+        {
+            if (TryGetArray(countEl, out var arr, listKey))
+            {
+                foreach (var item in arr.EnumerateArray())
+                    TryAddHeroStat(item, null, queueType, target, seenHeroKeys);
+            }
+        }
+
+        if (TryGetProp(countEl, "heroCountData", out var hcd))
+        {
+            if (hcd.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in hcd.EnumerateArray())
+                    TryAddHeroStat(item, null, "all", target, seenHeroKeys);
+            }
+            else if (hcd.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var prop in hcd.EnumerateObject())
+                {
+                    if (prop.Value.ValueKind == JsonValueKind.Object)
+                        TryAddHeroStat(prop.Value, prop.Name, "all", target, seenHeroKeys);
+                }
+            }
+        }
+
+        if (target.Count > 1)
+            target.Sort((a, b) =>
+            {
+                var c = b.PlayTimeSec.CompareTo(a.PlayTimeSec);
+                return c != 0 ? c : b.Games.CompareTo(a.Games);
+            });
+    }
+
+    private static void TryAddHeroStat(
+        JsonElement item,
+        string? heroKeyHint,
+        string queueType,
+        List<DashenHeroStatDto> target,
+        HashSet<string> seenHeroKeys)
+    {
+        if (item.ValueKind != JsonValueKind.Object) return;
+        var (heroName, catalogRoleName) = ResolveHeroInfo(item);
+        if (string.IsNullOrWhiteSpace(heroName) && !string.IsNullOrWhiteSpace(heroKeyHint))
+        {
+            var hintCat = DashenCatalog.ResolveHero(heroKeyHint, heroKeyHint);
+            heroName = !string.IsNullOrWhiteSpace(hintCat.HeroName) ? hintCat.HeroName : MapHeroString(heroKeyHint);
+            if (string.IsNullOrWhiteSpace(catalogRoleName)) catalogRoleName = hintCat.RoleName;
+        }
+        if (string.IsNullOrWhiteSpace(heroName) || !seenHeroKeys.Add($"{queueType}|{heroName}")) return;
+
+        var wins = GetInt(item, "winSum", "wins", "winCount", "win", "winNum");
+        var losses = GetInt(item, "loseSum", "losses", "lossCount", "lose", "loseCount", "lossNum");
+        var games = GetInt(item, "matchSum", "games", "gameCount", "totalGames", "matchCount", "playCount");
+        if (games == 0 && wins + losses > 0) games = wins + losses;
+
+        TryGetRateDouble(item, new[] { "winRate", "winRatio", "winningRate", "rate" }, out var rawRate, out var hadPercent);
+        var rate = NormalizePercentRate(rawRate, wins, games, hadPercent);
+
+        if (wins == 0 && losses == 0 && games > 0 && rate > 0)
+        {
+            wins = (int)Math.Round(games * rate / 100.0, MidpointRounding.AwayFromZero);
+        }
+
+        var roleRaw = GetStr(item, "roleType", "roleName", "role", "position", "heroRole", "roleGuid", "guideId");
+        var (_, roleName, _) = ResolveRoleInfo(roleRaw);
+        if (string.IsNullOrWhiteSpace(roleName))
+            roleName = catalogRoleName;
+
+        var playTimeSec = GetInt(item, "gameTime", "playTimeSec", "playTime", "duration", "useTime", "timePlayed");
+        var heroLevel = GetInt(item, "heroLevel", "level", "progressionLevel");
+        var (heroRankText, _) = ExtractFormattedRank(item, string.Empty, "heroRankInfo", "rankInfo", "heroRankText");
+
+        var kills = GetInt(item, "kills", "kill", "eliminations", "elim", "k");
+        var assists = GetInt(item, "assists", "assist", "a");
+        var deaths = GetInt(item, "deaths", "death", "d");
+        var heroDamage = GetLong(item, "heroDamage", "hero_damage", "damage", "dmg", "allDamage", "totalDamage", "outputDamage");
+        var healing = GetLong(item, "cure", "healing", "heal", "heals", "totalHealing", "heroCure");
+        var resistDamage = GetLong(item, "resistDamage", "resist_damage", "damageBlocked", "blockDamage", "shieldDamage", "mitigatedDamage");
+
+        double aveK = 0, aveA = 0, aveD = 0, aveDmg = 0, aveCure = 0, aveRes = 0;
+        if (TryGetProp(item, "statAveCount", out var sac) && sac.ValueKind == JsonValueKind.Object)
+        {
+            aveK = GetDouble(sac, "kill", "aveKill", "kills");
+            aveA = GetDouble(sac, "assist", "aveAssist", "assists");
+            aveD = GetDouble(sac, "death", "aveDeath", "deaths");
+            aveDmg = GetDouble(sac, "heroDamage", "aveHeroDamage", "aveDamage", "damage");
+            aveCure = GetDouble(sac, "cure", "aveCure", "healing", "aveHealing");
+            aveRes = GetDouble(sac, "resistDamage", "aveResistDamage", "damageBlocked");
+        }
+
+        double p10K = 0, p10A = 0, p10D = 0, p10Dmg = 0, p10Cure = 0, p10Res = 0;
+        if ((TryGetProp(item, "statPerTenMinCount", out var spt) || TryGetProp(item, "statPer10Count", out spt)) && spt.ValueKind == JsonValueKind.Object)
+        {
+            p10K = GetDouble(spt, "kill", "aveKill", "kills", "killPer10", "perTenMinKill");
+            p10A = GetDouble(spt, "assist", "aveAssist", "assists", "assistPer10", "perTenMinAssist");
+            p10D = GetDouble(spt, "death", "aveDeath", "deaths", "deathPer10", "perTenMinDeath");
+            p10Dmg = GetDouble(spt, "heroDamage", "aveHeroDamage", "aveDamage", "damage", "damagePer10", "perTenMinHeroDamage");
+            p10Cure = GetDouble(spt, "cure", "aveCure", "healing", "aveHealing", "curePer10", "perTenMinCure");
+            p10Res = GetDouble(spt, "resistDamage", "aveResistDamage", "damageBlocked", "resistDamagePer10", "perTenMinResistDamage");
+        }
+
+        // Derive totals when absent
+        if (kills == 0)
+        {
+            if (aveK > 0 && games > 0) kills = (int)Math.Round(aveK * games, MidpointRounding.AwayFromZero);
+            else if (p10K > 0 && playTimeSec > 0) kills = (int)Math.Round(p10K * playTimeSec / 600.0, MidpointRounding.AwayFromZero);
+        }
+        if (assists == 0)
+        {
+            if (aveA > 0 && games > 0) assists = (int)Math.Round(aveA * games, MidpointRounding.AwayFromZero);
+            else if (p10A > 0 && playTimeSec > 0) assists = (int)Math.Round(p10A * playTimeSec / 600.0, MidpointRounding.AwayFromZero);
+        }
+        if (deaths == 0)
+        {
+            if (aveD > 0 && games > 0) deaths = (int)Math.Round(aveD * games, MidpointRounding.AwayFromZero);
+            else if (p10D > 0 && playTimeSec > 0) deaths = (int)Math.Round(p10D * playTimeSec / 600.0, MidpointRounding.AwayFromZero);
+        }
+        if (heroDamage == 0)
+        {
+            if (aveDmg > 0 && games > 0) heroDamage = (long)Math.Round(aveDmg * games, MidpointRounding.AwayFromZero);
+            else if (p10Dmg > 0 && playTimeSec > 0) heroDamage = (long)Math.Round(p10Dmg * playTimeSec / 600.0, MidpointRounding.AwayFromZero);
+        }
+        if (healing == 0)
+        {
+            if (aveCure > 0 && games > 0) healing = (long)Math.Round(aveCure * games, MidpointRounding.AwayFromZero);
+            else if (p10Cure > 0 && playTimeSec > 0) healing = (long)Math.Round(p10Cure * playTimeSec / 600.0, MidpointRounding.AwayFromZero);
+        }
+        if (resistDamage == 0)
+        {
+            if (aveRes > 0 && games > 0) resistDamage = (long)Math.Round(aveRes * games, MidpointRounding.AwayFromZero);
+            else if (p10Res > 0 && playTimeSec > 0) resistDamage = (long)Math.Round(p10Res * playTimeSec / 600.0, MidpointRounding.AwayFromZero);
+        }
+
+        // Fallback Ave* and Per10* from totals when sub-objects were absent
+        if (games > 0)
+        {
+            if (aveK == 0 && kills > 0) aveK = Math.Round((double)kills / games, 2);
+            if (aveA == 0 && assists > 0) aveA = Math.Round((double)assists / games, 2);
+            if (aveD == 0 && deaths > 0) aveD = Math.Round((double)deaths / games, 2);
+            if (aveDmg == 0 && heroDamage > 0) aveDmg = Math.Round((double)heroDamage / games, 1);
+            if (aveCure == 0 && healing > 0) aveCure = Math.Round((double)healing / games, 1);
+            if (aveRes == 0 && resistDamage > 0) aveRes = Math.Round((double)resistDamage / games, 1);
+        }
+        if (playTimeSec > 0)
+        {
+            var factor = 600.0 / playTimeSec;
+            if (p10K == 0 && kills > 0) p10K = Math.Round(kills * factor, 2);
+            if (p10A == 0 && assists > 0) p10A = Math.Round(assists * factor, 2);
+            if (p10D == 0 && deaths > 0) p10D = Math.Round(deaths * factor, 2);
+            if (p10Dmg == 0 && heroDamage > 0) p10Dmg = Math.Round(heroDamage * factor, 1);
+            if (p10Cure == 0 && healing > 0) p10Cure = Math.Round(healing * factor, 1);
+            if (p10Res == 0 && resistDamage > 0) p10Res = Math.Round(resistDamage * factor, 1);
+        }
+
+        target.Add(new DashenHeroStatDto
+        {
+            QueueType = queueType,
+            HeroName = heroName,
+            RoleName = roleName,
+            IconUrl = GetStr(item, "iconUrl", "heroIcon", "heroImg", "heroAvatar", "icon", "avatar", "headUrl", "imgUrl") ?? string.Empty,
+            HeroLevel = heroLevel,
+            HeroRankText = heroRankText,
+            Games = games,
+            Wins = wins,
+            WinRate = rate,
+            PlayTimeSec = playTimeSec,
+            Kills = kills,
+            Assists = assists,
+            Deaths = deaths,
+            HeroDamage = heroDamage,
+            Healing = healing,
+            ResistDamage = resistDamage,
+            AveKills = Math.Round(aveK, 2),
+            AveAssists = Math.Round(aveA, 2),
+            AveDeaths = Math.Round(aveD, 2),
+            AveHeroDamage = Math.Round(aveDmg, 1),
+            AveHealing = Math.Round(aveCure, 1),
+            AveResistDamage = Math.Round(aveRes, 1),
+            Per10Kills = Math.Round(p10K, 2),
+            Per10Assists = Math.Round(p10A, 2),
+            Per10Deaths = Math.Round(p10D, 2),
+            Per10HeroDamage = Math.Round(p10Dmg, 1),
+            Per10Healing = Math.Round(p10Cure, 1),
+            Per10ResistDamage = Math.Round(p10Res, 1)
+        });
+    }
+
+    private static void ParseMatchListInto(
+        JsonElement listEl,
+        DashenPlayerOverview overview,
+        HashSet<string>? seenMatchKeys = null,
+        bool updateHasMore = true)
+    {
+        JsonElement arr;
+        if (listEl.ValueKind == JsonValueKind.Array)
+        {
+            arr = listEl;
+        }
+        else if (listEl.ValueKind == JsonValueKind.Object)
+        {
+            if (TryGetArray(listEl, out var found, "matchList", "recentMatchList", "matches", "list", "records", "items", "games"))
+                arr = found;
+            else
+                return;
+        }
+        else
+        {
+            return;
+        }
+
+        seenMatchKeys ??= new HashSet<string>(
+            overview.Matches.Select(m => !string.IsNullOrWhiteSpace(m.MatchId) ? $"id:{m.MatchId}" : $"fb:{m.BeginTs}|{m.MapName}|{m.HeroName}"),
+            StringComparer.Ordinal);
+
+        var items = new List<JsonElement>();
+        foreach (var item in arr.EnumerateArray())
+        {
+            if (item.ValueKind == JsonValueKind.Object)
+                items.Add(item);
+        }
+        ParseMatchElementsInto(items, overview, seenMatchKeys);
+
+        if (!updateHasMore) return;
+
+        if (listEl.ValueKind == JsonValueKind.Object)
+        {
+            var hasMore = GetBool(listEl, "hasMore", "hasNext", "more");
+            if (hasMore.HasValue)
+            {
+                overview.HasMore = hasMore.Value;
+                return;
+            }
+            var isEnd = GetBool(listEl, "isEnd", "end");
+            if (isEnd.HasValue)
+            {
+                overview.HasMore = !isEnd.Value;
+                return;
+            }
+        }
+        overview.HasMore = arr.GetArrayLength() >= 10;
+    }
+
+    private static void ParseMatchElementsInto(
+        IEnumerable<JsonElement> items,
+        DashenPlayerOverview overview,
+        HashSet<string> seenMatchKeys)
+    {
+        foreach (var item in items)
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            var matchId = (GetStr(item, "matchId", "id", "gameId", "recordId") ?? string.Empty).Trim();
+            var (resCode, resText) = NormalizeResult(item);
+            var rawMode = GetStr(item, "gameMode", "modeName", "mode");
+            var matchMode = !string.IsNullOrWhiteSpace(rawMode) ? NormalizeGameMode(rawMode) : overview.GameMode;
+            var (heroName, heroRoleName) = ResolveHeroInfo(item);
+            var (mapName, mapModeFromCat) = ResolveMapInfo(item);
+            var beginTs = NormalizeTimestamp(GetLong(item, "beginTs", "startTime", "beginTime", "timestamp", "createTime", "ts"));
+
+            var dedupKey = !string.IsNullOrWhiteSpace(matchId)
+                ? $"id:{matchId}"
+                : $"fb:{beginTs}|{mapName}|{heroName}|{rawMode}|{resCode}";
+            if (!seenMatchKeys.Add(dedupKey))
+                continue;
+
+            var roleRaw = GetStr(item, "roleType", "roleName", "role", "position", "roleGuid", "guideId");
+            if (string.IsNullOrWhiteSpace(roleRaw) && TryGetProp(item, "rankInfo", out var ri) && ri.ValueKind == JsonValueKind.Object)
+                roleRaw = GetStr(ri, "roleType", "role", "position", "roleGuid");
+            var (_, roleName, _) = ResolveRoleInfo(roleRaw);
+            if (string.IsNullOrWhiteSpace(roleName))
+                roleName = heroRoleName;
+
+            var (rankText, _) = ExtractFormattedRank(
+                item,
+                defaultUnranked: string.Empty,
+                "rankInfo", "lastRankInfo", "rankText", "rank", "tier");
+
+            var mapModeZh = TranslateMapMode(GetStr(item, "mapModeZh", "mapModeName", "mapTypeZh", "mapMode", "mapType"));
+            if (string.IsNullOrWhiteSpace(mapModeZh))
+                mapModeZh = mapModeFromCat;
+
+            overview.Matches.Add(new DashenMatchSummaryDto
+            {
+                MatchId = matchId,
+                Result = resCode,
+                ResultText = GetStr(item, "resultText") ?? resText,
+                GameMode = matchMode,
+                GameModeZh = GetStr(item, "gameModeZh", "modeZh") ?? TranslateGameModeZh(rawMode, matchMode),
+                InstanceTypeZh = TranslateInstanceType(GetStr(item, "instanceTypeZh", "instanceTypeName", "instanceType", "queueType", "ruleType")),
+                MapName = mapName,
+                MapModeZh = mapModeZh,
+                HeroName = heroName,
+                HeroIcon = GetStr(item, "heroIcon", "heroAvatar", "heroImg", "iconUrl", "avatar") ?? string.Empty,
+                RoleName = roleName,
+                RankText = rankText,
+                TeamScore = GetInt(item, "teamScore", "myScore", "ourScore", "allyScore", "selfScore", "score1"),
+                OpponentScore = GetInt(item, "opponentScore", "enemyScore", "rivalScore", "otherScore", "score2"),
+                Kills = GetInt(item, "kills", "kill", "eliminations", "elim", "k"),
+                Deaths = GetInt(item, "deaths", "death", "d"),
+                Assists = GetInt(item, "assists", "assist", "a"),
+                FinalHits = GetInt(item, "finalHits", "finalHit", "final_hit", "lastHit", "soloKills"),
+                HeroDamage = GetInt(item, "heroDamage", "hero_damage", "damage", "dmg", "allDamage", "totalDamage"),
+                Healing = GetInt(item, "cure", "healing", "heal", "heals", "totalHealing"),
+                ResistDamage = GetInt(item, "resistDamage", "resist_damage", "damageBlocked", "blockDamage", "mitigatedDamage"),
+                DamageTaken = GetInt(item, "damageTaken", "damage_taken", "hurt", "receiveDamage", "beDamage"),
+                HealingTaken = GetInt(item, "healingTaken", "healing_taken", "beCure", "receiveCure", "receivedHealing"),
+                BeginTs = beginTs,
+                DurationSec = GetInt(item, "gameTimeSec", "durationSec", "duration", "gameTime", "costTime", "matchTime"),
+                KillMax = GetBool(item, "killMax", "isKillMax") ?? false,
+                HeroDamageMax = GetBool(item, "heroDamageMax", "damageMax") ?? false,
+                CureMax = GetBool(item, "cureMax", "healingMax") ?? false,
+                ResistDamageMax = GetBool(item, "resistDamageMax", "blockMax") ?? false
+            });
+        }
+    }
+
+    private static void SortMatchesDesc(List<DashenMatchSummaryDto> matches)
+    {
+        if (matches.Count > 1)
+            matches.Sort((a, b) => b.BeginTs.CompareTo(a.BeginTs));
+    }
+
+    private static void ParsePlayerRowsInto(JsonElement arr, string team, List<DashenMatchPlayerDto> target, string? selfCustomerToken)
+    {
+        foreach (var item in arr.EnumerateArray())
+        {
+            if (item.ValueKind == JsonValueKind.Object)
+                target.Add(ParsePlayerDto(item, team, selfCustomerToken));
+        }
+    }
+
+    private static DashenMatchPlayerDto ParsePlayerDto(JsonElement row, string team, string? selfCustomerToken)
+    {
+        var customerToken = GetStr(row, "customerToken", "customer_token", "token", "userToken") ?? string.Empty;
+        var (heroName, heroRoleName) = ResolveHeroInfo(row);
+
+        var roleRaw = GetStr(row, "roleType", "roleName", "role", "position", "roleGuid", "guideId");
+        if (string.IsNullOrWhiteSpace(roleRaw) && TryGetProp(row, "rankInfo", out var ri) && ri.ValueKind == JsonValueKind.Object)
+            roleRaw = GetStr(ri, "roleType", "role", "position", "roleGuid");
+        if (string.IsNullOrWhiteSpace(roleRaw) && TryGetArray(row, out var hArr, "heroList", "heroes"))
+        {
+            foreach (var h in hArr.EnumerateArray())
+            {
+                if (h.ValueKind != JsonValueKind.Object) continue;
+                roleRaw = GetStr(h, "roleType", "role", "position", "roleGuid");
+                if (!string.IsNullOrWhiteSpace(roleRaw)) break;
+            }
+        }
+        var (_, roleName, _) = ResolveRoleInfo(roleRaw);
+        if (string.IsNullOrWhiteSpace(roleName))
+            roleName = heroRoleName;
+
+        var (rankText, isRanked) = ExtractFormattedRank(
+            row,
+            defaultUnranked: "未定级",
+            "rankInfo", "lastRankInfo", "rankText", "rank", "tier");
+
+        var isSelf = GetBool(row, "isSelf", "self", "isMe", "isCurrent") ?? false;
+        if (!isSelf && !string.IsNullOrWhiteSpace(selfCustomerToken) && !string.IsNullOrWhiteSpace(customerToken))
+            isSelf = string.Equals(selfCustomerToken.Trim(), customerToken.Trim(), StringComparison.Ordinal);
+
+        var perks = new List<DashenPerkDto>();
+        if (TryGetArray(row, out var perkArr, "perkList", "perks", "talents"))
+        {
+            foreach (var pk in perkArr.EnumerateArray())
+            {
+                if (pk.ValueKind != JsonValueKind.Object) continue;
+                perks.Add(new DashenPerkDto
+                {
+                    Guid = GetStr(pk, "guid", "perkGuid", "id") ?? string.Empty,
+                    Level = GetInt(pk, "level", "perkLevel", "tier"),
+                    Name = GetStr(pk, "name", "perkName") ?? string.Empty
+                });
+            }
+        }
+
+        var friendBnetIds = new List<string>();
+        if (TryGetArray(row, out var fbArr, "friendBnetIds", "friendIds", "partyIds"))
+        {
+            foreach (var fb in fbArr.EnumerateArray())
+            {
+                var idStr = (fb.ValueKind == JsonValueKind.String ? fb.GetString() : fb.ToString())?.Trim();
+                if (!string.IsNullOrWhiteSpace(idStr))
+                    friendBnetIds.Add(idStr);
+            }
+        }
+
+        return new DashenMatchPlayerDto
+        {
+            BattleTag = GetStr(row, "name", "playerName", "battleTag", "bnetTag", "nickName", "bnetName") ?? string.Empty,
+            BnetId = GetStr(row, "bnetId", "battleNetId", "bnet_id", "accountId", "uid") ?? string.Empty,
+            CustomerToken = customerToken,
+            Team = team,
+            HeroName = heroName,
+            HeroIcon = GetStr(row, "heroIcon", "heroAvatar", "heroImg", "iconUrl", "avatar") ?? string.Empty,
+            RoleName = roleName,
+            RankText = rankText,
+            IsRanked = isRanked,
+            Kills = GetInt(row, "kills", "kill", "eliminations", "elim", "k"),
+            Deaths = GetInt(row, "deaths", "death", "d"),
+            Assists = GetInt(row, "assists", "assist", "a"),
+            FinalHits = GetInt(row, "finalHits", "finalHit", "final_hit", "lastHit", "soloKills"),
+            HeroDamage = GetInt(row, "heroDamage", "hero_damage", "damage", "dmg", "allDamage", "totalDamage"),
+            Healing = GetInt(row, "cure", "healing", "heal", "heals", "totalHealing"),
+            ResistDamage = GetInt(row, "resistDamage", "resist_damage", "damageBlocked", "blockDamage", "mitigatedDamage"),
+            DamageTaken = GetInt(row, "damageTaken", "damage_taken", "hurt", "receiveDamage", "beDamage"),
+            HealingTaken = GetInt(row, "healingTaken", "healing_taken", "beCure", "receiveCure", "receivedHealing"),
+            ObjectiveTimeSec = GetInt(row, "targetCompetingTime", "objectiveTimeSec", "objectiveTime", "targetTime"),
+            IsSelf = isSelf,
+            Perks = perks,
+            FriendBnetIds = friendBnetIds
+        };
+    }
+
+    private static void ExtractBanHeroes(JsonElement obj, List<string> target, params string[] keys)
+    {
+        if (!TryGetArray(obj, out var arr, keys)) return;
+        foreach (var item in arr.EnumerateArray())
+        {
+            var (_, name, _) = ResolveHeroArrayItem(item);
+            if (!string.IsNullOrWhiteSpace(name))
+                target.Add(name);
+        }
+    }
+
+    private static void ExtractSelfHeroSwaps(JsonElement obj, List<DashenHeroSwapDto> target)
+    {
+        if (!TryGetArray(obj, out var arr, "heroList", "selfHeroUseInfoList", "selfHeroList")) return;
+        foreach (var item in arr.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            var (hName, _) = ResolveHeroInfo(item);
+            if (string.IsNullOrWhiteSpace(hName)) continue;
+            var useTimeSec = GetInt(item, "userTimeSec", "useTimeSec", "useTime", "gameTime");
+            TryGetRateDouble(item, new[] { "useTimeRate", "rate", "ratio" }, out var rawRate, out var hadPercent);
+            var rate = NormalizePercentRate(rawRate, 0, 0, hadPercent);
+            target.Add(new DashenHeroSwapDto
+            {
+                HeroName = hName,
+                UseTimeSec = useTimeSec,
+                UseTimeRate = rate
+            });
+        }
+    }
+
+    private static void AssignPartyGroups(List<DashenMatchPlayerDto> teamPlayers)
+    {
+        if (teamPlayers.Count < 2) return;
+        var bnetToIdx = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < teamPlayers.Count; i++)
+        {
+            var bid = teamPlayers[i].BnetId?.Trim();
+            if (!string.IsNullOrWhiteSpace(bid))
+                bnetToIdx.TryAdd(bid, i);
+        }
+
+        var adj = new HashSet<int>[teamPlayers.Count];
+        for (var i = 0; i < teamPlayers.Count; i++) adj[i] = new HashSet<int>();
+
+        for (var i = 0; i < teamPlayers.Count; i++)
+        {
+            foreach (var fid in teamPlayers[i].FriendBnetIds)
+            {
+                if (bnetToIdx.TryGetValue(fid.Trim(), out var j) && j != i)
+                {
+                    adj[i].Add(j);
+                    adj[j].Add(i);
+                }
+            }
+        }
+
+        var visited = new bool[teamPlayers.Count];
+        var nextGroup = 1;
+        for (var i = 0; i < teamPlayers.Count; i++)
+        {
+            if (visited[i] || adj[i].Count == 0) continue;
+            var comp = new List<int>();
+            var q = new Queue<int>();
+            visited[i] = true;
+            q.Enqueue(i);
+            while (q.Count > 0)
+            {
+                var cur = q.Dequeue();
+                comp.Add(cur);
+                foreach (var nb in adj[cur])
+                {
+                    if (!visited[nb])
+                    {
+                        visited[nb] = true;
+                        q.Enqueue(nb);
+                    }
+                }
+            }
+            if (comp.Count >= 2)
+            {
+                foreach (var idx in comp)
+                    teamPlayers[idx].PartyGroup = nextGroup;
+                nextGroup++;
+            }
+        }
+    }
+
+    private static (string HeroName, string RoleName) ResolveHeroInfo(JsonElement obj)
+    {
+        var heroGuid = GetStr(obj, "heroGuid", "hero_guid", "heroId", "hero_id", "heroID");
+        var heroNameRaw = GetStr(obj, "heroName", "hero_name", "hero", "heroCn", "roleHero", "name");
+
+        if (string.IsNullOrWhiteSpace(heroGuid) && string.IsNullOrWhiteSpace(heroNameRaw) &&
+            TryGetArray(obj, out var arr, "heroList", "heroes"))
+        {
+            foreach (var h in arr.EnumerateArray())
+            {
+                if (h.ValueKind == JsonValueKind.Object)
+                {
+                    heroGuid ??= GetStr(h, "heroGuid", "hero_guid", "heroId", "hero_id", "heroID");
+                    heroNameRaw ??= GetStr(h, "heroName", "hero_name", "name", "hero");
+                }
+                else
+                {
+                    heroNameRaw ??= h.ToString();
+                }
+                if (!string.IsNullOrWhiteSpace(heroGuid) || !string.IsNullOrWhiteSpace(heroNameRaw)) break;
+            }
+        }
+
+        var cat = DashenCatalog.ResolveHero(heroGuid, heroNameRaw);
+        if (!string.IsNullOrWhiteSpace(cat.HeroName))
+            return (cat.HeroName, cat.RoleName);
+
+        if (!string.IsNullOrWhiteSpace(heroNameRaw))
+            return (MapHeroString(heroNameRaw), string.Empty);
+
+        if (TryGetInt(obj, out var heroId, "heroId", "hero_id") && HeroParser.HeroById.TryGetValue(heroId, out var byId))
+            return (byId, string.Empty);
+
+        return (string.Empty, string.Empty);
+    }
+
+    private static string ResolveHeroName(JsonElement obj) => ResolveHeroInfo(obj).HeroName;
+
+    private static string MapHeroString(string raw)
+    {
+        var cleaned = raw.Replace('_', ' ').Trim();
+        if (int.TryParse(cleaned, NumberStyles.Integer, CultureInfo.InvariantCulture, out var numId) &&
+            HeroParser.HeroById.TryGetValue(numId, out var byNum))
+            return byNum;
+        var (mapped, _) = HeroParser.ParseFileName(cleaned + "_2026-01-01.mp4", DateTime.Today);
+        return string.IsNullOrEmpty(mapped) ? raw.Trim() : mapped;
+    }
+
+    private static (string MapName, string MapModeZh) ResolveMapInfo(JsonElement obj)
+    {
+        var mapGuid = GetStr(obj, "mapGuid", "map_guid", "mapId", "map_id");
+        var mapNameRaw = GetStr(obj, "mapName", "map_name", "map", "mapCn", "sceneName");
+        var cat = DashenCatalog.ResolveMap(mapGuid, mapNameRaw);
+        if (!string.IsNullOrWhiteSpace(cat.MapName))
+            return (cat.MapName, cat.MapModeZh);
+        if (!string.IsNullOrWhiteSpace(mapNameRaw))
+            return (mapNameRaw, string.Empty);
+        if (TryGetInt(obj, out var mapId, "mapId", "map_id") && HeroParser.MapById.TryGetValue(mapId, out var byId))
+            return (byId, string.Empty);
+        return (string.Empty, string.Empty);
+    }
+
+    private static string ResolveMapName(JsonElement obj) => ResolveMapInfo(obj).MapName;
+
+    private static (string RoleKey, string RoleName, int Order) ResolveRoleInfo(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return (string.Empty, string.Empty, 99);
+        var s = raw.Trim();
+        var low = s.ToLowerInvariant();
+        if (s == "972777519512029264" || low.Contains("tank") || low.Contains("重装") || low.Contains("坦克"))
+            return ("tank", "重装", 0);
+        if (s == "972777519512029262" || low.Contains("damage") || low.Contains("offense") || low.Contains("dps") || low.Contains("输出"))
+            return ("damage", "输出", 1);
+        if (s == "972777519512029265" || low.Contains("support") || low.Contains("healer") || low.Contains("支援") || low.Contains("辅助"))
+            return ("support", "支援", 2);
+        if (low.Contains("open") || low.Contains("开放") || low.Contains("自由"))
+            return ("open", "开放职责", 3);
+        return (low, s, 99);
+    }
+
+    private static int GetRoleSortOrder(string roleKey) => roleKey switch
+    {
+        "tank" => 0,
+        "damage" => 1,
+        "support" => 2,
+        "open" => 3,
+        _ => 99
+    };
+
+    private static string TranslateGameModeZh(string? rawMode, string fallbackNormMode)
+    {
+        if (string.IsNullOrWhiteSpace(rawMode))
+            return GameModeToZh(fallbackNormMode);
+        return rawMode.Trim().ToLowerInvariant() switch
+        {
+            "sportpreset" => "竞技 · 预设职责",
+            "sportopen" => "竞技 · 开放职责",
+            "leisurepreset" or "quickpreset" => "快速 · 预设职责",
+            "leisureopen" or "quickopen" => "快速 · 开放职责",
+            "sportfight" => "角斗竞技",
+            "quickfight" or "leisurefight" => "角斗快速",
+            _ => GameModeToZh(fallbackNormMode)
+        };
+    }
+
+    private static string TranslateMapMode(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+        var t = raw.Trim();
+        return t.ToLowerInvariant() switch
+        {
+            "escort" or "payload" => "运载目标",
+            "control" or "koth" => "占领要点",
+            "hybrid" => "混合模式",
+            "push" => "机动推进",
+            "flashpoint" => "闪点作战",
+            "clash" => "交锋",
+            "assault" or "2cp" => "攻防作战",
+            _ => t
+        };
+    }
+
+    private static string TranslateInstanceType(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+        var t = raw.Trim();
+        return t.ToLowerInvariant() switch
+        {
+            "it_ranked" => "竞技模式",
+            "it_quick" => "快速模式",
+            "role_queue" or "role_lock" or "role" => "职责预设",
+            "open_queue" or "open" => "开放职责",
+            _ => t
+        };
+    }
+
+    private static (string Code, string Text) NormalizeResult(JsonElement obj)
+    {
+        if (TryGetInt(obj, out var matchRet, "matchRet"))
+        {
+            if (matchRet == 1) return ("win", "胜利");
+            if (matchRet == 0) return ("draw", "平局");
+            if (matchRet is -1 or 2) return ("loss", "失败");
+        }
+
+        var raw = (GetStr(obj, "result", "outcome", "win", "isWin", "status", "gameResult") ?? string.Empty).Trim().ToLowerInvariant();
+        return raw switch
+        {
+            "win" or "victory" or "1" or "true" or "胜" or "胜利" => ("win", "胜利"),
+            "loss" or "lose" or "defeat" or "0" or "false" or "负" or "失败" => ("loss", "失败"),
+            "draw" or "tie" or "2" or "平" or "平局" => ("draw", "平局"),
+            _ => ("unknown", "未知")
+        };
+    }
+
+    private static string FormatGameTime(JsonElement obj)
+    {
+        var raw = GetStr(obj, "gameTimeText", "gameTime", "playTime", "totalTime", "timePlayed", "totalGameTime");
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+        if (long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var num) && num > 1000)
+            return $"{num / 3600}小时";
+        return raw;
+    }
+
+    private static long NormalizeTimestamp(long ts) => ts > 1_000_000_000_000L ? ts / 1000 : ts;
+
+    private static (string Text, bool IsRanked) ExtractFormattedRank(
+        JsonElement obj,
+        string defaultUnranked,
+        params string[] keys)
+    {
+        foreach (var k in keys)
+        {
+            if (!TryGetProp(obj, k, out var val)) continue;
+            if (val.ValueKind == JsonValueKind.Object)
+            {
+                var rankName = GetStr(val, "rank_name", "rankName", "tierName", "tier", "name", "rank", "rankText")?.Trim() ?? string.Empty;
+                var subTier = GetStr(val, "rank_sub_tier", "rankSubTier", "subTier", "division", "level", "sub_tier")?.Trim() ?? string.Empty;
+                var formatted = FormatTierAndSubTier(rankName, subTier);
+                if (formatted.IsRanked) return formatted;
+                if (!string.IsNullOrEmpty(rankName)) return (defaultUnranked, false);
+            }
+            else if (val.ValueKind == JsonValueKind.String)
+            {
+                var s = val.GetString()?.Trim() ?? string.Empty;
+                if (string.IsNullOrEmpty(s)) continue;
+                var formatted = FormatTierAndSubTier(s, string.Empty);
+                if (formatted.IsRanked) return formatted;
+                return (defaultUnranked, false);
+            }
+        }
+        return (defaultUnranked, false);
+    }
+
+    private static (string Text, bool IsRanked) FormatTierAndSubTier(string rankName, string subTier)
+    {
+        var trimmed = rankName.Trim();
+        if (UnrankedSentinels.Contains(trimmed))
+            return ("未定级", false);
+
+        var sub = subTier.Trim();
+        if (UnrankedSentinels.Contains(sub))
+            sub = string.Empty;
+
+        // Handle combined strings like "Diamond 3", "Top 500 #42", "大师 3"
+        var m = Regex.Match(trimmed, @"^(.*?)\s*[#＃]?\s*(\d+)$");
+        var basePart = trimmed;
+        if (m.Success && !trimmed.Equals("Top 500", StringComparison.OrdinalIgnoreCase) &&
+            !trimmed.Equals("Top500", StringComparison.OrdinalIgnoreCase) &&
+            !trimmed.Equals("500强", StringComparison.OrdinalIgnoreCase))
+        {
+            basePart = m.Groups[1].Value.Trim();
+            if (string.IsNullOrEmpty(sub)) sub = m.Groups[2].Value.Trim();
+        }
+
+        if (UnrankedSentinels.Contains(basePart))
+            return ("未定级", false);
+
+        var tierCn = MapTierName(basePart);
+        if (string.IsNullOrEmpty(sub))
+            return (tierCn, true);
+
+        if (tierCn == "500强")
+            return ($"500强 #{sub.TrimStart('#', '＃')}", true);
+
+        return ($"{tierCn} {sub}", true);
+    }
+
+    private static string MapTierName(string rawTier) => rawTier.Trim().ToLowerInvariant() switch
+    {
+        "bronze" or "青铜" => "青铜",
+        "silver" or "白银" => "白银",
+        "gold" or "黄金" => "黄金",
+        "platinum" or "plat" or "白金" or "铂金" => "白金",
+        "emerald" or "翡翠" => "翡翠",
+        "diamond" or "钻石" => "钻石",
+        "master" or "大师" => "大师",
+        "grandmaster" or "gm" or "宗师" => "宗师",
+        "champion" or "英杰" => "英杰",
+        "top 500" or "top500" or "top_500" or "500强" => "500强",
+        _ => rawTier.Trim()
+    };
+
+    private static string ComputeRankRangeText(List<DashenMatchPlayerDto> allies, List<DashenMatchPlayerDto> enemies)
+    {
+        DashenMatchPlayerDto? minP = null;
+        DashenMatchPlayerDto? maxP = null;
+        int minScore = int.MaxValue;
+        int maxScore = int.MinValue;
+
+        foreach (var p in allies.Concat(enemies))
+        {
+            if (!p.IsRanked || string.IsNullOrWhiteSpace(p.RankText)) continue;
+            var score = ComputeRankOrderScore(p.RankText);
+            if (score <= 0) continue;
+            if (score < minScore) { minScore = score; minP = p; }
+            if (score > maxScore) { maxScore = score; maxP = p; }
+        }
+
+        if (minP == null || maxP == null) return string.Empty;
+        return string.Equals(minP.RankText, maxP.RankText, StringComparison.Ordinal)
+            ? minP.RankText
+            : $"{minP.RankText} ~ {maxP.RankText}";
+    }
+
+    private static int ComputeRankOrderScore(string rankText)
+    {
+        if (rankText.StartsWith("500强", StringComparison.Ordinal))
+        {
+            var m = Regex.Match(rankText, @"#(\d+)");
+            var pos = m.Success && int.TryParse(m.Groups[1].Value, out var n) ? Math.Clamp(n, 1, 500) : 500;
+            return 1000 + (501 - pos);
+        }
+
+        var parts = rankText.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var tier = parts[0] switch
+        {
+            "青铜" => 1,
+            "白银" => 2,
+            "黄金" => 3,
+            "白金" => 4,
+            "翡翠" => 5,
+            "钻石" => 6,
+            "大师" => 7,
+            "宗师" => 8,
+            "英杰" => 9,
+            _ => 0
+        };
+        if (tier == 0) return 0;
+        var div = parts.Length > 1 && int.TryParse(parts[1], out var d) ? Math.Clamp(d, 1, 5) : 3;
+        return tier * 10 + (6 - div);
+    }
+
+    private static string FormatSearchSummary(JsonElement? searchRoot)
+    {
+        var codeStr = "unknown";
+        var successStr = "unknown";
+        var msgStr = "empty";
+        var dataState = "unknown";
+
+        if (searchRoot is { ValueKind: JsonValueKind.Object } root)
+        {
+            if (TryGetInt(root, out var code, "code", "status"))
+                codeStr = code.ToString(CultureInfo.InvariantCulture);
+
+            var succ = GetBool(root, "success");
+            if (succ.HasValue)
+                successStr = succ.Value ? "true" : "false";
+
+            var rawMsg = GetStr(root, "msg", "message", "errmsg")?.Trim();
+            if (!string.IsNullOrWhiteSpace(rawMsg))
+                msgStr = rawMsg.Length > 80 ? rawMsg[..80] + "..." : rawMsg;
+
+            if (!TryGetProp(root, "data", out var dataEl) && !TryGetProp(root, "result", out dataEl))
+                dataState = "missing";
+            else if (dataEl.ValueKind == JsonValueKind.Null || dataEl.ValueKind == JsonValueKind.Undefined)
+                dataState = "null";
+            else if (dataEl.ValueKind == JsonValueKind.Object)
+            {
+                using var objEnum = dataEl.EnumerateObject();
+                dataState = objEnum.MoveNext() ? "missing_customerToken" : "empty_object";
+            }
+            else if (dataEl.ValueKind == JsonValueKind.Array)
+                dataState = dataEl.GetArrayLength() == 0 ? "empty_array" : "missing_customerToken";
+            else
+                dataState = dataEl.ValueKind.ToString().ToLowerInvariant();
+        }
+
+        return $"code={codeStr}, success={successStr}, msg={msgStr}, data={dataState}";
+    }
+
+    private static string BuildSearchNotFoundMessage(string btag, JsonElement? searchRoot)
+    {
+        var displayTag = string.IsNullOrWhiteSpace(btag) ? "(当前登录账号)" : btag;
+        return $"未能通过搜索接口解析玩家 \"{displayTag}\"（上游返回 {FormatSearchSummary(searchRoot)}）。请核对 BattleTag 大小写与 # 后数字；网易大神搜索库可能未收录部分账号，建议通过“查询当前登录账号 / 国服好友 / 同局玩家”入口直接查询。";
+    }
+
+    private sealed class ShareReportBundle
+    {
+        public string ExactName { get; set; } = string.Empty;
+        public string IconUrl { get; set; } = string.Empty;
+        public string Title { get; set; } = string.Empty;
+        public List<JsonElement> RawMatches { get; } = new();
+        public List<string> PartnerBnetIds { get; } = new();
+        public bool HasContent =>
+            !string.IsNullOrWhiteSpace(ExactName) ||
+            !string.IsNullOrWhiteSpace(IconUrl) ||
+            !string.IsNullOrWhiteSpace(Title) ||
+            RawMatches.Count > 0;
+    }
+
+    private async Task<ShareReportBundle> FetchBestShareReportAsync(
+        DashenCredential cred,
+        string preferredMode,
+        CancellationToken ct)
+    {
+        var bundle = new ShareReportBundle();
+        var seenMatchKeys = new HashSet<string>(StringComparer.Ordinal);
+        var seenPartnerIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        async Task CollectOneAsync(string mode, string roleType)
+        {
+            try
+            {
+                using var doc = await QueryShareReportAsync(cred, mode, ct, roleType);
+                var payload = UnwrapPayload(doc.RootElement);
+                if (payload is not { ValueKind: JsonValueKind.Object } obj) return;
+
+                if (TryGetProp(obj, "user", out var userEl) && userEl.ValueKind == JsonValueKind.Object)
+                {
+                    if (string.IsNullOrWhiteSpace(bundle.ExactName))
+                        bundle.ExactName = (GetStr(userEl, "name", "battleTag", "bnetTag", "nickName", "roleName") ?? string.Empty).Trim();
+                    if (string.IsNullOrWhiteSpace(bundle.IconUrl))
+                        bundle.IconUrl = (GetStr(userEl, "icon", "iconUrl", "avatar", "portrait", "headUrl", "avatarUrl") ?? string.Empty).Trim();
+                    if (string.IsNullOrWhiteSpace(bundle.Title))
+                        bundle.Title = (GetStr(userEl, "title", "titleName", "namecard", "playerTitle") ?? string.Empty).Trim();
+                }
+
+                if (TryGetProp(obj, "partners", out var partnersEl) && partnersEl.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var pKey in new[] { "best", "worst" })
+                    {
+                        if (!TryGetProp(partnersEl, pKey, out var partnerVal)) continue;
+                        if (partnerVal.ValueKind == JsonValueKind.Object)
+                        {
+                            var bid = GetStr(partnerVal, "bnetId", "bnet_id", "battleNetId", "roleId", "uid");
+                            if (!string.IsNullOrWhiteSpace(bid) && seenPartnerIds.Add(bid))
+                                bundle.PartnerBnetIds.Add(bid);
+                        }
+                        else if (partnerVal.ValueKind == JsonValueKind.Array)
+                        {
+                            foreach (var pItem in partnerVal.EnumerateArray())
+                            {
+                                if (pItem.ValueKind != JsonValueKind.Object) continue;
+                                var bid = GetStr(pItem, "bnetId", "bnet_id", "battleNetId", "roleId", "uid");
+                                if (!string.IsNullOrWhiteSpace(bid) && seenPartnerIds.Add(bid))
+                                    bundle.PartnerBnetIds.Add(bid);
+                            }
+                        }
+                    }
+                }
+
+                if (TryGetArray(obj, out var matchesEl, "matches", "matchList", "list", "records"))
+                {
+                    foreach (var item in matchesEl.EnumerateArray())
+                    {
+                        if (item.ValueKind != JsonValueKind.Object) continue;
+                        var matchId = (GetStr(item, "matchId", "id", "gameId", "recordId") ?? string.Empty).Trim();
+                        var dedupKey = !string.IsNullOrWhiteSpace(matchId)
+                            ? $"id:{matchId}"
+                            : $"fb:{GetLong(item, "beginTs", "startTime")}|{GetStr(item, "mapGuid", "mapId")}|{GetStr(item, "heroGuid", "heroId")}|{GetStr(item, "gameMode")}|{GetStr(item, "matchRet")}";
+                        if (seenMatchKeys.Add(dedupKey))
+                            bundle.RawMatches.Add(item.Clone());
+                    }
+                }
+            }
+            catch (DashenApiException ex) when (ex.StatusCode is not (401 or 403 or 429))
+            {
+                // Non-fatal share report fetch failure
+            }
+        }
+
+        await CollectOneAsync(preferredMode, "preset");
+        await CollectOneAsync(preferredMode, "open");
+
+        if (bundle.RawMatches.Count == 0)
+        {
+            var altMode = string.Equals(preferredMode, "sport", StringComparison.OrdinalIgnoreCase) ? "leisure" : "sport";
+            await CollectOneAsync(altMode, "preset");
+            await CollectOneAsync(altMode, "open");
+        }
+
+        return bundle;
+    }
+
+    private async Task<string> TryDiscoverSelfTokenFromFriendsAsync(
+        DashenCredential cred,
+        string btag,
+        string exactName,
+        string mode,
+        string season,
+        ShareReportBundle shareBundle,
+        DashenFriendsResponse friendsResp,
+        CancellationToken ct)
+    {
+        if (friendsResp.Friends.Count == 0) return string.Empty;
+
+        var partnerOrder = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < shareBundle.PartnerBnetIds.Count; i++)
+            partnerOrder.TryAdd(shareBundle.PartnerBnetIds[i], i);
+
+        var candidates = friendsResp.Friends
+            .Where(f => !string.IsNullOrWhiteSpace(f.CustomerToken))
+            .OrderBy(f => !string.IsNullOrWhiteSpace(f.BnetId) && partnerOrder.TryGetValue(f.BnetId, out var idx) ? idx : int.MaxValue)
+            .ThenByDescending(f => f.MatchCount)
+            .Take(2)
+            .ToList();
+
+        if (candidates.Count == 0) return string.Empty;
+
+        string? MatchSelfInDetail(DashenMatchDetailResponse detail)
+        {
+            var selfTag = !string.IsNullOrWhiteSpace(cred.SavedBattleTag) ? cred.SavedBattleTag.Trim() : btag;
+            foreach (var p in detail.Allies.Concat(detail.Enemies))
+            {
+                if (string.IsNullOrWhiteSpace(p.CustomerToken)) continue;
+                var idMatch = !string.IsNullOrWhiteSpace(cred.RoleId) &&
+                              string.Equals(p.BnetId, cred.RoleId, StringComparison.OrdinalIgnoreCase);
+                var nameMatch = (!string.IsNullOrWhiteSpace(exactName) && string.Equals(p.BattleTag, exactName, StringComparison.OrdinalIgnoreCase)) ||
+                                (!string.IsNullOrWhiteSpace(selfTag) && string.Equals(p.BattleTag, selfTag, StringComparison.OrdinalIgnoreCase));
+                if (idMatch || nameMatch)
+                    return p.CustomerToken.Trim();
+            }
+            return null;
+        }
+
+        var extraCalls = 0;
+        var shareMatchIds = shareBundle.RawMatches
+            .Select(m => (GetStr(m, "matchId", "id", "gameId", "recordId") ?? string.Empty).Trim())
+            .Where(id => !string.IsNullOrWhiteSpace(id))
+            .Distinct(StringComparer.Ordinal)
+            .Take(2)
+            .ToList();
+
+        // Stage 1: up to 2 queryMatchInfo calls on share/getReport matchIds using friend token
+        for (var i = 0; i < shareMatchIds.Count && extraCalls < 2; i++)
+        {
+            var friendTok = candidates[Math.Min(i, candidates.Count - 1)].CustomerToken;
+            extraCalls++;
+            try
+            {
+                var detail = await QueryMatchDetailAsync(cred, friendTok, shareMatchIds[i], mode, ct);
+                var found = MatchSelfInDetail(detail);
+                if (!string.IsNullOrWhiteSpace(found))
+                    return found;
+            }
+            catch (DashenApiException ex) when (ex.StatusCode is not (401 or 403 or 429))
+            {
+                // Try next match/stage
+            }
+        }
+
+        // Stage 2: up to 2 calls max (queryMatchList on top 1 friend, then queryMatchInfo on overlapping/recent match)
+        if (extraCalls < 4)
+        {
+            var topFriend = candidates[0];
+            try
+            {
+                extraCalls++;
+                using var listDoc = await QueryMatchListAsync(cred, topFriend.CustomerToken, mode, 1, season, ct);
+                var listPayload = UnwrapPayload(listDoc.RootElement);
+                var friendMatchIds = new List<string>();
+                if (listPayload.HasValue)
+                {
+                    JsonElement arr = default;
+                    var hasArr = listPayload.Value.ValueKind == JsonValueKind.Array
+                        ? (arr = listPayload.Value).ValueKind == JsonValueKind.Array
+                        : listPayload.Value.ValueKind == JsonValueKind.Object &&
+                          TryGetArray(listPayload.Value, out arr, "matchList", "matches", "list", "records", "items", "games");
+                    if (hasArr)
+                    {
+                        foreach (var item in arr.EnumerateArray())
+                        {
+                            if (item.ValueKind != JsonValueKind.Object) continue;
+                            var mid = (GetStr(item, "matchId", "id", "gameId", "recordId") ?? string.Empty).Trim();
+                            if (!string.IsNullOrWhiteSpace(mid)) friendMatchIds.Add(mid);
+                        }
+                    }
+                }
+
+                var shareSet = new HashSet<string>(shareMatchIds, StringComparer.Ordinal);
+                var targetMatchId = friendMatchIds.FirstOrDefault(id => shareSet.Contains(id))
+                                    ?? friendMatchIds.FirstOrDefault();
+
+                if (!string.IsNullOrWhiteSpace(targetMatchId) && extraCalls < 4)
+                {
+                    extraCalls++;
+                    var detail = await QueryMatchDetailAsync(cred, topFriend.CustomerToken, targetMatchId, mode, ct);
+                    var found = MatchSelfInDetail(detail);
+                    if (!string.IsNullOrWhiteSpace(found))
+                        return found;
+                }
+            }
+            catch (DashenApiException ex) when (ex.StatusCode is not (401 or 403 or 429))
+            {
+                // Ignore non-fatal discovery failure
+            }
+        }
+
+        return string.Empty;
+    }
+
+    private static DashenPlayerOverview BuildDegradedShareReportOverview(
+        DashenCredential cred,
+        string btag,
+        string exactName,
+        string mode,
+        string season,
+        ShareReportBundle shareBundle,
+        JsonElement? lastSearchRoot)
+    {
+        var searchNote = lastSearchRoot.HasValue ? $" (搜索返回: {FormatSearchSummary(lastSearchRoot)})" : string.Empty;
+        var overview = new DashenPlayerOverview
+        {
+            BattleTag = !string.IsNullOrWhiteSpace(exactName) ? exactName : btag,
+            BnetId = cred.RoleId,
+            IconUrl = shareBundle.IconUrl,
+            Title = shareBundle.Title,
+            GameMode = mode,
+            Season = season,
+            HasMore = false,
+            Notice = $"网易大神搜索接口未返回该账号的公开查询令牌，当前已自动切换为账号直属近 7 天战报（不含完整赛季段位）；也可通过下方国服好友或同局玩家继续查看。{searchNote}"
+        };
+
+        var seenIds = new HashSet<string>(StringComparer.Ordinal);
+        ParseMatchElementsInto(shareBundle.RawMatches, overview, seenIds);
+        SortMatchesDesc(overview.Matches);
+        overview.HasMore = false;
+        return overview;
+    }
+
+    private List<DashenFriendDto> ParseFriendsFromPayload(JsonElement root, string selfRoleId)
+    {
+        var result = new List<DashenFriendDto>();
+        var payload = UnwrapPayload(root);
+        if (payload is not { ValueKind: JsonValueKind.Object } obj) return result;
+
+        var tokenMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (TryGetProp(obj, "customerTokenMap", out var mapEl) && mapEl.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var kv in mapEl.EnumerateObject())
+            {
+                var tok = kv.Value.ValueKind == JsonValueKind.String ? kv.Value.GetString()?.Trim() : kv.Value.ToString().Trim();
+                if (!string.IsNullOrWhiteSpace(kv.Name) && !string.IsNullOrWhiteSpace(tok))
+                {
+                    tokenMap[kv.Name] = tok;
+                    if (!string.IsNullOrWhiteSpace(selfRoleId) &&
+                        string.Equals(kv.Name, selfRoleId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _selfCustomerTokenCache[selfRoleId] = tok;
+                    }
+                }
+            }
+        }
+
+        if (!TryGetArray(obj, out var listEl, "friendList", "billboardList", "list", "friends"))
+            return result;
+
+        foreach (var item in listEl.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            var battleTag = GetStr(item, "bnetAccountName", "battleTag", "bnetTag", "name", "nickName") ?? string.Empty;
+            var bnetId = GetStr(item, "bnetId", "bnet_id", "battleNetId", "roleId", "uid") ?? string.Empty;
+            var customerToken = GetStr(item, "customerToken", "customer_token", "token") ?? string.Empty;
+
+            if (string.IsNullOrWhiteSpace(customerToken) && !string.IsNullOrWhiteSpace(bnetId) &&
+                tokenMap.TryGetValue(bnetId, out var tokById))
+            {
+                customerToken = tokById;
+            }
+            if (string.IsNullOrWhiteSpace(customerToken) && !string.IsNullOrWhiteSpace(battleTag) &&
+                tokenMap.TryGetValue(battleTag, out var tokByTag))
+            {
+                customerToken = tokByTag;
+            }
+
+            if (!string.IsNullOrWhiteSpace(selfRoleId) &&
+                !string.IsNullOrWhiteSpace(customerToken) &&
+                string.Equals(bnetId, selfRoleId, StringComparison.OrdinalIgnoreCase))
+            {
+                _selfCustomerTokenCache[selfRoleId] = customerToken;
+            }
+
+            var matchCnt = GetInt(item, "matchCnt", "matchCount", "games", "gameCount", "totalGames");
+            var winCnt = GetInt(item, "winMatchCnt", "winCount", "wins", "winNum");
+            TryGetRateDouble(item, new[] { "winRatio", "winRate", "rate" }, out var rawRate, out var hadPercent);
+            var rate = NormalizePercentRate(rawRate, winCnt, matchCnt, hadPercent);
+
+            var playTimeSec = GetInt(item, "playTimeSec");
+            if (playTimeSec <= 0)
+            {
+                var rawTime = GetDouble(item, "matchTime", "playTime", "gameTime", "totalTime");
+                if (rawTime > 0)
+                {
+                    playTimeSec = rawTime < 1000 && (matchCnt == 0 || rawTime < matchCnt * 60.0)
+                        ? (int)Math.Round(rawTime * 3600.0)
+                        : (int)Math.Round(rawTime);
+                }
+            }
+
+            result.Add(new DashenFriendDto
+            {
+                BattleTag = battleTag,
+                BnetId = bnetId,
+                CustomerToken = customerToken,
+                IconUrl = GetStr(item, "icon", "iconUrl", "avatar", "portrait", "headUrl", "avatarUrl") ?? string.Empty,
+                Title = GetStr(item, "title", "titleName", "namecard", "playerTitle") ?? string.Empty,
+                MatchCount = matchCnt,
+                WinCount = winCnt,
+                WinRate = rate,
+                PlayTimeSec = playTimeSec,
+                MaxWinningStreak = GetInt(item, "maxWinningStreak", "maxWinStreak", "winStreak")
+            });
+        }
+
+        return result;
+    }
+
+    public static List<DashenFriendAwardDto> ParseFriendAwards(JsonElement root)
+    {
+        var awards = new List<DashenFriendAwardDto>();
+        var payload = UnwrapPayload(root);
+        if (payload is not { ValueKind: JsonValueKind.Object } obj) return awards;
+
+        var tokenMap = BuildCustomerTokenMap(obj);
+        var friendLookup = new Dictionary<string, (string BattleTag, string IconUrl, string CustomerToken)>(StringComparer.OrdinalIgnoreCase);
+        if (TryGetArray(obj, out var listEl, "friendList", "billboardList", "list", "friends"))
+        {
+            foreach (var item in listEl.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                var bid = GetStr(item, "bnetId", "bnet_id", "battleNetId", "roleId", "uid") ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(bid)) continue;
+                var tag = GetStr(item, "bnetAccountName", "battleTag", "bnetTag", "name", "nickName") ?? string.Empty;
+                var icon = GetStr(item, "icon", "iconUrl", "avatar", "portrait", "headUrl", "avatarUrl") ?? string.Empty;
+                var tok = GetStr(item, "customerToken", "customer_token", "token") ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(tok) && tokenMap.TryGetValue(bid, out var mappedTok))
+                    tok = mappedTok;
+                friendLookup.TryAdd(bid, (tag, icon, tok));
+            }
+        }
+
+        var defs = new (string JsonKey, string AwardKey, string AwardTitle)[]
+        {
+            ("matchTimeFriend", "matchTime", "肝帝之王"),
+            ("winRatioFriend", "winRatio", "胜率之星"),
+            ("maxWinningStreakFriend", "maxWinningStreak", "连胜达人"),
+            ("rankLevelFriend", "rankLevel", "段位天花板")
+        };
+
+        foreach (var (jsonKey, awardKey, awardTitle) in defs)
+        {
+            if (!TryGetProp(obj, jsonKey, out var el) || el.ValueKind != JsonValueKind.Object)
+                continue;
+
+            var battleTag = GetStr(el, "bnetAccountName", "battleTag", "bnetTag", "name", "nickName") ?? string.Empty;
+            var bnetId = GetStr(el, "bnetId", "bnet_id", "battleNetId", "roleId", "uid") ?? string.Empty;
+            var customerToken = GetStr(el, "customerToken", "customer_token", "token") ?? string.Empty;
+            var iconUrl = GetStr(el, "icon", "iconUrl", "avatar", "portrait", "headUrl", "avatarUrl") ?? string.Empty;
+
+            if (!string.IsNullOrWhiteSpace(bnetId) && friendLookup.TryGetValue(bnetId, out var fl))
+            {
+                if (string.IsNullOrWhiteSpace(battleTag)) battleTag = fl.BattleTag;
+                if (string.IsNullOrWhiteSpace(iconUrl)) iconUrl = fl.IconUrl;
+                if (string.IsNullOrWhiteSpace(customerToken)) customerToken = fl.CustomerToken;
+            }
+            if (string.IsNullOrWhiteSpace(customerToken) && !string.IsNullOrWhiteSpace(bnetId) &&
+                tokenMap.TryGetValue(bnetId, out var tokById))
+            {
+                customerToken = tokById;
+            }
+            if (string.IsNullOrWhiteSpace(customerToken) && !string.IsNullOrWhiteSpace(battleTag) &&
+                tokenMap.TryGetValue(battleTag, out var tokByTag))
+            {
+                customerToken = tokByTag;
+            }
+
+            if (string.IsNullOrWhiteSpace(battleTag) && string.IsNullOrWhiteSpace(bnetId))
+                continue;
+
+            var valueText = FormatFriendAwardValue(awardKey, el);
+            awards.Add(new DashenFriendAwardDto
+            {
+                AwardKey = awardKey,
+                AwardTitle = awardTitle,
+                BattleTag = battleTag,
+                BnetId = bnetId,
+                CustomerToken = customerToken,
+                IconUrl = iconUrl,
+                ValueText = valueText
+            });
+        }
+
+        return awards;
+    }
+
+    private static string FormatFriendAwardValue(string awardKey, JsonElement el)
+    {
+        switch (awardKey)
+        {
+            case "matchTime":
+            {
+                var sec = GetInt(el, "playTimeSec");
+                if (sec <= 0)
+                {
+                    var matchCnt = GetInt(el, "matchCnt", "matchCount", "games", "gameCount");
+                    var rawTime = GetDouble(el, "matchTime", "playTime", "gameTime", "totalTime");
+                    if (rawTime > 0)
+                    {
+                        sec = rawTime < 1000 && (matchCnt == 0 || rawTime < matchCnt * 60.0)
+                            ? (int)Math.Round(rawTime * 3600.0)
+                            : (int)Math.Round(rawTime);
+                    }
+                }
+                if (sec >= 3600) return $"{sec / 3600.0:0.#} 小时";
+                if (sec > 0) return $"{Math.Max(1, (int)Math.Round(sec / 60.0))} 分钟";
+                return GetStr(el, "valueText", "value") ?? string.Empty;
+            }
+            case "winRatio":
+            {
+                TryGetRateDouble(el, new[] { "winRatio", "winRate", "rate" }, out var rawRate, out var hadPercent);
+                var rate = NormalizePercentRate(
+                    rawRate,
+                    GetInt(el, "winMatchCnt", "winCount", "wins", "winNum"),
+                    GetInt(el, "matchCnt", "matchCount", "games", "gameCount"),
+                    hadPercent);
+                return rate > 0 ? $"{rate:0.#}%" : (GetStr(el, "valueText", "value") ?? string.Empty);
+            }
+            case "maxWinningStreak":
+            {
+                var streak = GetInt(el, "maxWinningStreak", "maxWinStreak", "winStreak", "streak");
+                return streak > 0 ? $"{streak} 连胜" : (GetStr(el, "valueText", "value") ?? string.Empty);
+            }
+            case "rankLevel":
+            {
+                var (rankText, isRanked) = ExtractFormattedRank(
+                    el, string.Empty, "rankInfo", "lastRankInfo", "maxRankInfo", "rankLevel", "rank");
+                if (isRanked && !string.IsNullOrWhiteSpace(rankText)) return rankText;
+                var rawRank = GetStr(el, "rankName", "rankText", "rankLevel", "rank", "title", "valueText");
+                if (!string.IsNullOrWhiteSpace(rawRank))
+                {
+                    var formatted = FormatTierAndSubTier(rawRank, string.Empty);
+                    return formatted.IsRanked ? formatted.Text : rawRank.Trim();
+                }
+                return string.Empty;
+            }
+            default:
+                return GetStr(el, "valueText", "value") ?? string.Empty;
+        }
+    }
+
+    public static DashenShareReportResponse ParseShareReport(
+        JsonElement root,
+        string mode,
+        string roleType,
+        string timeType)
+    {
+        var resp = new DashenShareReportResponse
+        {
+            GameMode = NormalizeGameMode(mode),
+            RoleType = string.Equals(roleType?.Trim(), "open", StringComparison.OrdinalIgnoreCase) ? "open" : "preset",
+            TimeType = string.Equals(timeType?.Trim(), "today", StringComparison.OrdinalIgnoreCase) ? "today" : "sevenDays"
+        };
+
+        var payload = UnwrapPayload(root);
+        if (payload is not { ValueKind: JsonValueKind.Object } obj)
+        {
+            resp.Notice = "当前时间范围内暂无战报数据。";
+            return resp;
+        }
+
+        var tokenMap = BuildCustomerTokenMap(obj);
+
+        if (TryGetProp(obj, "user", out var userEl) && userEl.ValueKind == JsonValueKind.Object)
+        {
+            resp.BattleTag = (GetStr(userEl, "name", "battleTag", "bnetTag", "nickName", "roleName") ?? string.Empty).Trim();
+            resp.IconUrl = (GetStr(userEl, "icon", "iconUrl", "avatar", "portrait", "headUrl", "avatarUrl") ?? string.Empty).Trim();
+        }
+        if (string.IsNullOrWhiteSpace(resp.BattleTag))
+            resp.BattleTag = (GetStr(obj, "battleTag", "bnetTag", "name", "userName") ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(resp.IconUrl))
+            resp.IconUrl = (GetStr(obj, "iconUrl", "icon", "avatar", "headUrl") ?? string.Empty).Trim();
+
+        if (TryGetProp(obj, "dateRange", out var drEl) && drEl.ValueKind == JsonValueKind.Object)
+        {
+            var start = GetStr(drEl, "startDate", "beginDate", "start", "begin") ?? string.Empty;
+            var end = GetStr(drEl, "endDate", "end", "finish") ?? string.Empty;
+            if (!string.IsNullOrWhiteSpace(start) || !string.IsNullOrWhiteSpace(end))
+                resp.DateRange = $"{start} ~ {end}".Trim(' ', '~');
+        }
+        if (string.IsNullOrWhiteSpace(resp.DateRange))
+            resp.DateRange = (GetStr(obj, "dateRange", "dateText", "timeRange", "period") ?? string.Empty).Trim();
+
+        var ovSrc = TryGetProp(obj, "overview", out var ovEl) && ovEl.ValueKind == JsonValueKind.Object
+            ? ovEl
+            : TryGetProp(obj, "summary", out var sumEl) && sumEl.ValueKind == JsonValueKind.Object
+                ? sumEl
+                : obj;
+
+        resp.TotalGames = GetInt(ovSrc, "totalGames", "matchSum", "matchCnt", "matchCount", "games", "total", "playCount");
+        resp.Wins = GetInt(ovSrc, "wins", "winSum", "winCnt", "winMatchCnt", "winCount", "win");
+        resp.Losses = GetInt(ovSrc, "losses", "loseSum", "loseCnt", "lossCount", "loseCount", "lose");
+        if (resp.TotalGames == 0 && resp.Wins + resp.Losses > 0)
+            resp.TotalGames = resp.Wins + resp.Losses;
+        TryGetRateDouble(ovSrc, new[] { "winRate", "winRatio", "winningRate", "rate" }, out var ovRawRate, out var ovHadPercent);
+        resp.WinRate = NormalizePercentRate(
+            ovRawRate,
+            resp.Wins,
+            resp.TotalGames,
+            ovHadPercent);
+        resp.AveKills = Math.Round(GetDouble(ovSrc, "aveKill", "aveKills", "avgKill", "avgKills", "killAve"), 1);
+        resp.AveDeaths = Math.Round(GetDouble(ovSrc, "aveDeath", "aveDeaths", "avgDeath", "avgDeaths", "deathAve"), 1);
+        resp.AveAssists = Math.Round(GetDouble(ovSrc, "aveAssist", "aveAssists", "avgAssist", "avgAssists", "assistAve"), 1);
+        resp.AveDamage = Math.Round(GetDouble(ovSrc, "aveDamage", "aveHeroDamage", "avgDamage", "avgHeroDamage", "damageAve"), 1);
+        resp.AveHealing = Math.Round(GetDouble(ovSrc, "aveCure", "aveHealing", "aveHeal", "avgCure", "avgHealing", "cureAve"), 1);
+        resp.AveResistDamage = Math.Round(GetDouble(ovSrc, "aveResistDamage", "aveBlockDamage", "avgResistDamage", "resistDamageAve"), 1);
+
+        if (TryGetArray(obj, out var dailyArr, "daily", "dailyList", "dayList", "days", "dailyStats"))
+        {
+            foreach (var item in dailyArr.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                var wins = GetInt(item, "wins", "winSum", "winCnt", "winCount", "win");
+                var losses = GetInt(item, "losses", "loseSum", "loseCnt", "lossCount", "loseCount", "lose");
+                var draws = GetInt(item, "draws", "drawSum", "drawCnt", "drawCount", "draw", "ties");
+                var total = GetInt(item, "total", "totalGames", "matchSum", "matchCnt", "matchCount", "games");
+                if (total == 0 && wins + losses + draws > 0) total = wins + losses + draws;
+                TryGetRateDouble(item, new[] { "winRate", "winRatio", "rate" }, out var dRawRate, out var dHadPercent);
+                resp.Daily.Add(new DashenShareDailyDto
+                {
+                    Date = GetStr(item, "date", "day", "dateStr", "statDate", "label") ?? string.Empty,
+                    Wins = wins,
+                    Losses = losses,
+                    Draws = draws,
+                    Total = total,
+                    WinRate = NormalizePercentRate(dRawRate, wins, total, dHadPercent)
+                });
+            }
+        }
+
+        if (TryGetArray(obj, out var heroArr, "heroTop3", "topHeroes", "heroList", "heroTop", "heroes"))
+        {
+            foreach (var item in heroArr.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                var (_, heroName, roleName) = ResolveCatalogHero(item);
+                var games = GetInt(item, "games", "matchSum", "matchCnt", "matchCount", "total", "playCount");
+                var wins = GetInt(item, "wins", "winSum", "winCnt", "winCount", "win");
+                TryGetRateDouble(item, new[] { "winRate", "winRatio", "rate" }, out var hRawRate, out var hHadPercent);
+                resp.HeroTop3.Add(new DashenShareHeroTopDto
+                {
+                    HeroName = heroName,
+                    HeroIcon = GetStr(item, "heroIcon", "icon", "iconUrl", "avatar", "headUrl") ?? string.Empty,
+                    RoleName = roleName,
+                    Games = games,
+                    Wins = wins,
+                    WinRate = NormalizePercentRate(hRawRate, wins, games, hHadPercent),
+                    AveKills = Math.Round(GetDouble(item, "aveKill", "aveKills", "avgKill", "avgKills"), 1),
+                    AveDeaths = Math.Round(GetDouble(item, "aveDeath", "aveDeaths", "avgDeath", "avgDeaths"), 1),
+                    AveDamage = Math.Round(GetDouble(item, "aveDamage", "aveHeroDamage", "avgDamage", "avgHeroDamage"), 1),
+                    AveHealing = Math.Round(GetDouble(item, "aveCure", "aveHealing", "aveHeal", "avgCure", "avgHealing"), 1)
+                });
+            }
+        }
+
+        if (TryGetProp(obj, "partners", out var partnersEl) && partnersEl.ValueKind == JsonValueKind.Object)
+        {
+            if (TryGetProp(partnersEl, "best", out var bestVal) || TryGetProp(partnersEl, "bestPartners", out bestVal))
+                ParseSharePartnersInto(bestVal, tokenMap, resp.BestPartners);
+            if (TryGetProp(partnersEl, "worst", out var worstVal) || TryGetProp(partnersEl, "worstPartners", out worstVal))
+                ParseSharePartnersInto(worstVal, tokenMap, resp.WorstPartners);
+        }
+        if (resp.BestPartners.Count == 0 && TryGetProp(obj, "bestPartners", out var topBest))
+            ParseSharePartnersInto(topBest, tokenMap, resp.BestPartners);
+        if (resp.WorstPartners.Count == 0 && TryGetProp(obj, "worstPartners", out var topWorst))
+            ParseSharePartnersInto(topWorst, tokenMap, resp.WorstPartners);
+
+        if (TryGetArray(obj, out var tsArr, "teamSize", "teamSizeList", "teamSizes", "groupList"))
+        {
+            foreach (var item in tsArr.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                var size = GetInt(item, "size", "teamSize", "playerCount", "num", "count");
+                var label = GetStr(item, "sizeLabel", "label", "name", "title");
+                if (string.IsNullOrWhiteSpace(label) && size > 0)
+                    label = size == 1 ? "单排" : $"{size}排";
+                var games = GetInt(item, "games", "matchSum", "matchCnt", "matchCount", "total");
+                var wins = GetInt(item, "wins", "winSum", "winCnt", "winCount", "win");
+                TryGetRateDouble(item, new[] { "winRate", "winRatio", "rate" }, out var tsRawRate, out var tsHadPercent);
+                resp.TeamSizes.Add(new DashenShareTeamSizeDto
+                {
+                    SizeLabel = label ?? string.Empty,
+                    Size = size,
+                    Games = games,
+                    Wins = wins,
+                    WinRate = NormalizePercentRate(tsRawRate, wins, games, tsHadPercent)
+                });
+            }
+        }
+
+        if (TryGetArray(obj, out var rdArr, "ratingDist", "ratingDistList", "ratingList", "evaluateDist", "evaluateList"))
+        {
+            foreach (var item in rdArr.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                var count = GetInt(item, "count", "num", "cnt", "value", "total");
+                TryGetRateDouble(item, new[] { "rate", "ratio", "percent", "percentage" }, out var rdRawRate, out var rdHadPercent);
+                resp.RatingDist.Add(new DashenShareRatingDistDto
+                {
+                    Label = GetStr(item, "label", "name", "rating", "title", "level", "type") ?? string.Empty,
+                    Count = count,
+                    Rate = NormalizePercentRate(rdRawRate, count, resp.TotalGames, rdHadPercent)
+                });
+            }
+        }
+        else if (TryGetProp(obj, "ratingDist", out var rdObj) && rdObj.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in rdObj.EnumerateObject())
+            {
+                var count = prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetInt32(out var n)
+                    ? n
+                    : (prop.Value.ValueKind == JsonValueKind.String && int.TryParse(prop.Value.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) ? parsed : 0);
+                resp.RatingDist.Add(new DashenShareRatingDistDto
+                {
+                    Label = prop.Name,
+                    Count = count,
+                    Rate = NormalizePercentRate(0, count, resp.TotalGames)
+                });
+            }
+        }
+
+        if (resp.TotalGames == 0 && resp.Daily.Count == 0 && resp.HeroTop3.Count == 0 &&
+            resp.BestPartners.Count == 0 && resp.WorstPartners.Count == 0 &&
+            resp.TeamSizes.Count == 0 && resp.RatingDist.Count == 0)
+        {
+            resp.Notice = "当前时间范围内暂无战报数据。";
+        }
+
+        return resp;
+    }
+
+    private static void ParseSharePartnersInto(
+        JsonElement val,
+        Dictionary<string, string> tokenMap,
+        List<DashenSharePartnerDto> target)
+    {
+        void AddOne(JsonElement item)
+        {
+            if (item.ValueKind != JsonValueKind.Object) return;
+            var battleTag = GetStr(item, "battleTag", "bnetAccountName", "bnetTag", "name", "nickName") ?? string.Empty;
+            var bnetId = GetStr(item, "bnetId", "bnet_id", "battleNetId", "roleId", "uid") ?? string.Empty;
+            var customerToken = GetStr(item, "customerToken", "customer_token", "token") ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(customerToken) && !string.IsNullOrWhiteSpace(bnetId) &&
+                tokenMap.TryGetValue(bnetId, out var tokById))
+                customerToken = tokById;
+            if (string.IsNullOrWhiteSpace(customerToken) && !string.IsNullOrWhiteSpace(battleTag) &&
+                tokenMap.TryGetValue(battleTag, out var tokByTag))
+                customerToken = tokByTag;
+
+            var games = GetInt(item, "games", "matchSum", "matchCnt", "matchCount", "total");
+            var wins = GetInt(item, "wins", "winSum", "winCnt", "winCount", "win");
+            var hasLosses = TryGetInt(item, out var losses, "losses", "loseSum", "loseCnt", "lossCount", "loseCount", "lose");
+            if (games == 0 && wins + losses > 0) games = wins + losses;
+            if (!hasLosses && games > 0 && wins >= 0 && wins <= games)
+                losses = games - wins;
+
+            TryGetRateDouble(item, new[] { "winRate", "winRatio", "rate" }, out var pRawRate, out var pHadPercent);
+            target.Add(new DashenSharePartnerDto
+            {
+                BattleTag = battleTag,
+                BnetId = bnetId,
+                CustomerToken = customerToken,
+                IconUrl = GetStr(item, "iconUrl", "icon", "avatar", "portrait", "headUrl", "avatarUrl") ?? string.Empty,
+                Games = games,
+                Wins = wins,
+                Losses = losses,
+                WinRate = NormalizePercentRate(pRawRate, wins, games, pHadPercent)
+            });
+        }
+
+        if (val.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in val.EnumerateArray())
+                AddOne(item);
+        }
+        else if (val.ValueKind == JsonValueKind.Object)
+        {
+            AddOne(val);
+        }
+    }
+
+    public static DashenHeroBillboardResponse ParseHeroBillboard(JsonElement root, string customerToken)
+    {
+        var resp = new DashenHeroBillboardResponse
+        {
+            CustomerToken = (customerToken ?? string.Empty).Trim()
+        };
+
+        var payload = UnwrapPayload(root);
+        if (payload == null)
+        {
+            resp.Notice = "暂无英雄榜上榜数据。";
+            return resp;
+        }
+
+        JsonElement listEl = default;
+        var hasList = false;
+        if (payload.Value.ValueKind == JsonValueKind.Array)
+        {
+            listEl = payload.Value;
+            hasList = true;
+        }
+        else if (payload.Value.ValueKind == JsonValueKind.Object)
+        {
+            hasList = TryGetArray(payload.Value, out listEl, "list", "billboardList", "heroList", "items", "records", "rankList", "heroBillboard");
+        }
+
+        if (hasList)
+        {
+            foreach (var item in listEl.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                var (heroGuid, heroName, roleName) = ResolveCatalogHero(item);
+                var games = GetInt(item, "games", "matchSum", "matchCnt", "matchCount", "totalGames");
+                var wins = GetInt(item, "wins", "winSum", "winCnt", "winCount", "win");
+                var updatedText = GetStr(item, "updatedAtText", "updateTime", "updatedAt", "updateDate", "refreshTime") ?? string.Empty;
+                if (long.TryParse(updatedText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var rawTs) && rawTs > 1_000_000_000L)
+                {
+                    var ts = NormalizeTimestamp(rawTs);
+                    if (ts >= 0 && ts <= 253402300799L)
+                    {
+                        updatedText = DateTimeOffset.FromUnixTimeSeconds(ts)
+                            .ToLocalTime()
+                            .ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+                    }
+                }
+
+                TryGetRateDouble(item, new[] { "winRate", "winRatio", "rate" }, out var hbRawRate, out var hbHadPercent);
+                resp.Items.Add(new DashenHeroBillboardItemDto
+                {
+                    HeroGuid = heroGuid,
+                    HeroName = heroName,
+                    HeroIcon = GetStr(item, "heroIcon", "icon", "iconUrl", "headUrl", "avatar") ?? string.Empty,
+                    RoleName = roleName,
+                    RankNum = GetInt(item, "rankNum", "rank", "ranking", "rankNo", "pos"),
+                    Score = GetInt(item, "score", "heroScore", "power", "rankScore", "points"),
+                    RankTitle = GetStr(item, "rankTitle", "title", "badgeName", "titleName", "label") ?? string.Empty,
+                    AreaName = GetStr(item, "areaName", "province", "cityName", "regionName", "area") ?? string.Empty,
+                    WinRate = NormalizePercentRate(hbRawRate, wins, games, hbHadPercent),
+                    Games = games,
+                    UpdatedAtText = updatedText
+                });
+            }
+        }
+
+        if (resp.Items.Count == 0)
+            resp.Notice = "该玩家暂无英雄榜上榜记录。";
+
+        return resp;
+    }
+
+    public static DashenProvinceRankResponse ParseProvinceRank(JsonElement root, string province, string roleType)
+    {
+        var resp = new DashenProvinceRankResponse
+        {
+            Province = string.IsNullOrWhiteSpace(province) ? "全国" : province.Trim(),
+            RoleType = string.Equals(roleType?.Trim(), "open", StringComparison.OrdinalIgnoreCase) ? "open" : "preset"
+        };
+
+        var payload = UnwrapPayload(root);
+        if (payload == null)
+        {
+            resp.Notice = "暂无省榜排行数据。";
+            return resp;
+        }
+
+        if (payload.Value.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in payload.Value.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.Object)
+                    resp.Entries.Add(ParseProvinceRankEntry(item));
+            }
+        }
+        else if (payload.Value.ValueKind == JsonValueKind.Object)
+        {
+            var obj = payload.Value;
+            foreach (var selfKey in new[] { "selfEntry", "self", "myRank", "selfRank", "userRank", "myInfo" })
+            {
+                if (TryGetProp(obj, selfKey, out var selfEl) && selfEl.ValueKind == JsonValueKind.Object)
+                {
+                    resp.SelfEntry = ParseProvinceRankEntry(selfEl);
+                    break;
+                }
+            }
+
+            if (TryGetArray(obj, out var arr, "entries", "rankList", "list", "billboardList", "provinceRankList", "items", "records"))
+            {
+                foreach (var item in arr.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.Object)
+                        resp.Entries.Add(ParseProvinceRankEntry(item));
+                }
+            }
+        }
+
+        if (resp.Entries.Count == 0 && resp.SelfEntry == null)
+            resp.Notice = "当前筛选条件下暂无省榜排行数据。";
+
+        return resp;
+    }
+
+    private static DashenProvinceRankEntryDto ParseProvinceRankEntry(JsonElement item)
+    {
+        var (_, heroName, _) = ResolveCatalogHero(item);
+        var games = GetInt(item, "games", "matchSum", "matchCnt", "matchCount", "totalGames");
+        var wins = GetInt(item, "wins", "winSum", "winCnt", "winCount", "win");
+        var (rankText, isRanked) = ExtractFormattedRank(
+            item, string.Empty, "rankInfo", "lastRankInfo", "maxRankInfo", "rankText", "rankName");
+        if (!isRanked || string.IsNullOrWhiteSpace(rankText))
+            rankText = GetStr(item, "rankTitle", "title", "tierText", "rankText") ?? string.Empty;
+
+        TryGetRateDouble(item, new[] { "winRate", "winRatio", "rate" }, out var prRawRate, out var prHadPercent);
+        return new DashenProvinceRankEntryDto
+        {
+            RankNum = GetInt(item, "rankNum", "rank", "ranking", "rankNo", "pos"),
+            BattleTag = GetStr(item, "battleTag", "bnetAccountName", "bnetTag", "name", "nickName", "userName") ?? string.Empty,
+            BnetId = GetStr(item, "bnetId", "bnet_id", "battleNetId", "roleId", "uid") ?? string.Empty,
+            CustomerToken = GetStr(item, "customerToken", "customer_token", "token") ?? string.Empty,
+            IconUrl = GetStr(item, "iconUrl", "icon", "avatar", "portrait", "headUrl", "avatarUrl") ?? string.Empty,
+            HeroName = heroName,
+            HeroIcon = GetStr(item, "heroIcon", "heroImg", "heroAvatar") ?? string.Empty,
+            Score = GetInt(item, "score", "heroScore", "power", "rankScore", "points"),
+            AreaName = GetStr(item, "areaName", "province", "cityName", "districtName", "regionName", "area") ?? string.Empty,
+            RankText = rankText,
+            WinRate = NormalizePercentRate(prRawRate, wins, games, prHadPercent),
+            Games = games
+        };
+    }
+
+    private static (string HeroGuid, string HeroName, string RoleName) ResolveHeroArrayItem(JsonElement item)
+    {
+        if (item.ValueKind == JsonValueKind.Object)
+        {
+            var resolved = ResolveCatalogHero(item);
+            if (!string.IsNullOrWhiteSpace(resolved.HeroName))
+                return resolved;
+            var fallbackId = GetStr(item, "guid", "id");
+            if (string.IsNullOrWhiteSpace(fallbackId))
+                return (string.Empty, string.Empty, string.Empty);
+            var catObj = DashenCatalog.ResolveHero(fallbackId, fallbackId);
+            return (
+                !string.IsNullOrWhiteSpace(catObj.HeroGuid) ? catObj.HeroGuid : fallbackId,
+                !string.IsNullOrWhiteSpace(catObj.HeroName) ? catObj.HeroName : MapHeroString(fallbackId),
+                catObj.RoleName);
+        }
+
+        var g = (item.ValueKind == JsonValueKind.String
+            ? item.GetString()
+            : item.ValueKind == JsonValueKind.Number ? item.ToString() : null)?.Trim();
+        if (string.IsNullOrWhiteSpace(g))
+            return (string.Empty, string.Empty, string.Empty);
+        var cat = DashenCatalog.ResolveHero(g, g);
+        return (
+            !string.IsNullOrWhiteSpace(cat.HeroGuid) ? cat.HeroGuid : g,
+            !string.IsNullOrWhiteSpace(cat.HeroName) ? cat.HeroName : MapHeroString(g),
+            cat.RoleName);
+    }
+
+    private static (string HeroGuid, string HeroName, string RoleName) ResolveCatalogHero(JsonElement item)
+    {
+        var rawGuid = GetStr(item, "heroGuid", "hero_guid", "heroId", "hero_id", "heroID") ?? string.Empty;
+        var rawName = GetStr(item, "heroName", "hero_name", "hero", "heroCn");
+        var cat = DashenCatalog.ResolveHero(rawGuid, rawName);
+        var heroName = !string.IsNullOrWhiteSpace(cat.HeroName)
+            ? cat.HeroName
+            : (!string.IsNullOrWhiteSpace(rawName) ? MapHeroString(rawName) : string.Empty);
+        var roleName = !string.IsNullOrWhiteSpace(cat.RoleName)
+            ? cat.RoleName
+            : ResolveRoleInfo(GetStr(item, "roleType", "roleName", "role", "position")).RoleName;
+        var resolvedGuid = !string.IsNullOrWhiteSpace(cat.HeroGuid) ? cat.HeroGuid : rawGuid;
+        return (resolvedGuid, heroName, roleName);
+    }
+
+    private static Dictionary<string, string> BuildCustomerTokenMap(JsonElement obj)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (TryGetProp(obj, "customerTokenMap", out var mapEl) && mapEl.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var kv in mapEl.EnumerateObject())
+            {
+                var tok = kv.Value.ValueKind == JsonValueKind.String ? kv.Value.GetString()?.Trim() : kv.Value.ToString().Trim();
+                if (!string.IsNullOrWhiteSpace(kv.Name) && !string.IsNullOrWhiteSpace(tok))
+                    map[kv.Name] = tok;
+            }
+        }
+        return map;
+    }
+
+    public static double NormalizePercentRate(double rawRate, int wins = 0, int total = 0, bool hadPercent = false)
+    {
+        if (!double.IsFinite(rawRate) || rawRate <= 0)
+            return total > 0 && wins > 0 ? Math.Round(wins * 100.0 / total, 1) : 0;
+        if (hadPercent || rawRate > 1.0)
+            return Math.Round(rawRate, 1);
+        if (wins > 0 && total > 0)
+        {
+            var expected = wins * 100.0 / total;
+            return Math.Abs(rawRate * 100.0 - expected) <= Math.Abs(rawRate - expected)
+                ? Math.Round(rawRate * 100.0, 1)
+                : Math.Round(rawRate, 1);
+        }
+        return Math.Round(rawRate * 100.0, 1);
+    }
+
+    private static DashenFriendsResponse CloneFriendsResponse(DashenFriendsResponse src, bool fromCache) => new()
+    {
+        Season = src.Season,
+        Mode = src.Mode,
+        SortKey = src.SortKey,
+        FromCache = fromCache,
+        Friends = src.Friends,
+        Awards = src.Awards
+    };
+
+    private static DashenShareReportResponse CloneShareReport(DashenShareReportResponse src, bool fromCache) => new()
+    {
+        GameMode = src.GameMode,
+        RoleType = src.RoleType,
+        TimeType = src.TimeType,
+        DateRange = src.DateRange,
+        BattleTag = src.BattleTag,
+        IconUrl = src.IconUrl,
+        TotalGames = src.TotalGames,
+        Wins = src.Wins,
+        Losses = src.Losses,
+        WinRate = src.WinRate,
+        AveKills = src.AveKills,
+        AveDeaths = src.AveDeaths,
+        AveAssists = src.AveAssists,
+        AveDamage = src.AveDamage,
+        AveHealing = src.AveHealing,
+        AveResistDamage = src.AveResistDamage,
+        FromCache = fromCache,
+        Notice = src.Notice,
+        Daily = src.Daily,
+        HeroTop3 = src.HeroTop3,
+        BestPartners = src.BestPartners,
+        WorstPartners = src.WorstPartners,
+        TeamSizes = src.TeamSizes,
+        RatingDist = src.RatingDist
+    };
+
+    private static DashenHeroBillboardResponse CloneHeroBillboard(DashenHeroBillboardResponse src, bool fromCache) => new()
+    {
+        CustomerToken = src.CustomerToken,
+        FromCache = fromCache,
+        Notice = src.Notice,
+        Items = src.Items
+    };
+
+    private static DashenProvinceRankResponse CloneProvinceRank(DashenProvinceRankResponse src, bool fromCache) => new()
+    {
+        Province = src.Province,
+        RoleType = src.RoleType,
+        FromCache = fromCache,
+        Notice = src.Notice,
+        SelfEntry = src.SelfEntry,
+        Entries = src.Entries
+    };
+
+    private static DashenPlayerOverview CloneOverview(DashenPlayerOverview src, bool fromCache) => new()
+    {
+        BattleTag = src.BattleTag,
+        BnetId = src.BnetId,
+        CustomerToken = src.CustomerToken,
+        IconUrl = src.IconUrl,
+        Title = src.Title,
+        Level = src.Level,
+        GameTimeText = src.GameTimeText,
+        Season = src.Season,
+        GameMode = src.GameMode,
+        HasMore = src.HasMore,
+        FromCache = fromCache,
+        Notice = src.Notice,
+        Summary = src.Summary,
+        RecentForm = src.RecentForm,
+        FrequentHeroes = src.FrequentHeroes,
+        ProvinceRanks = src.ProvinceRanks,
+        SocialStats = src.SocialStats,
+        RoleRanks = src.RoleRanks,
+        HeroStats = src.HeroStats,
+        Matches = src.Matches
+    };
+
+    private static DashenMatchDetailResponse CloneMatchDetail(DashenMatchDetailResponse src, bool fromCache) => new()
+    {
+        MatchId = src.MatchId,
+        MapName = src.MapName,
+        GameMode = src.GameMode,
+        GameModeZh = src.GameModeZh,
+        ResultText = src.ResultText,
+        TeamScore = src.TeamScore,
+        OpponentScore = src.OpponentScore,
+        RankRangeText = src.RankRangeText,
+        BeginTs = src.BeginTs,
+        DurationSec = src.DurationSec,
+        FromCache = fromCache,
+        TeamBanHeroes = src.TeamBanHeroes,
+        EnemyBanHeroes = src.EnemyBanHeroes,
+        SelfHeroSwaps = src.SelfHeroSwaps,
+        Allies = src.Allies,
+        Enemies = src.Enemies
+    };
+
+    private static JsonElement? UnwrapPayload(JsonElement? root)
+    {
+        if (root is not { } el) return null;
+        if (el.ValueKind == JsonValueKind.Object)
+        {
+            if (TryGetProp(el, "result", out var res) && res.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+                return res;
+            if (TryGetProp(el, "data", out var data) && data.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+                return data;
+        }
+        return el;
+    }
+
+    private static bool TryGetProp(JsonElement obj, string name, out JsonElement val)
+    {
+        if (obj.ValueKind == JsonValueKind.Object)
+        {
+            if (obj.TryGetProperty(name, out val)) return true;
+            foreach (var p in obj.EnumerateObject())
+            {
+                if (string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase))
+                {
+                    val = p.Value;
+                    return true;
+                }
+            }
+        }
+        val = default;
+        return false;
+    }
+
+    private static bool TryGetArray(JsonElement obj, out JsonElement arr, params string[] keys)
+    {
+        foreach (var k in keys)
+        {
+            if (TryGetProp(obj, k, out arr) && arr.ValueKind == JsonValueKind.Array) return true;
+        }
+        arr = default;
+        return false;
+    }
+
+    private static string? GetStr(JsonElement obj, params string[] keys)
+    {
+        foreach (var k in keys)
+        {
+            if (!TryGetProp(obj, k, out var v)) continue;
+            if (v.ValueKind == JsonValueKind.String) return v.GetString();
+            if (v.ValueKind is JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False) return v.ToString();
+        }
+        return null;
+    }
+
+    private static bool TryGetInt(JsonElement obj, out int val, params string[] keys)
+    {
+        foreach (var k in keys)
+        {
+            if (!TryGetProp(obj, k, out var v)) continue;
+            if (v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out val)) return true;
+            if (v.ValueKind == JsonValueKind.String && int.TryParse(v.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out val)) return true;
+        }
+        val = 0;
+        return false;
+    }
+
+    private static int GetInt(JsonElement obj, params string[] keys) => TryGetInt(obj, out var v, keys) ? v : 0;
+
+    private static long GetLong(JsonElement obj, params string[] keys)
+    {
+        foreach (var k in keys)
+        {
+            if (!TryGetProp(obj, k, out var v)) continue;
+            if (v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var l)) return l;
+            if (v.ValueKind == JsonValueKind.String && long.TryParse(v.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out l)) return l;
+        }
+        return 0;
+    }
+
+    private static bool TryGetRateDouble(JsonElement el, string[] keys, out double rate, out bool hadPercent)
+    {
+        foreach (var k in keys)
+        {
+            if (!TryGetProp(el, k, out var v)) continue;
+            if (v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var d) && double.IsFinite(d))
+            {
+                rate = d;
+                hadPercent = false;
+                return true;
+            }
+            if (v.ValueKind == JsonValueKind.String)
+            {
+                var raw = v.GetString();
+                if (raw != null)
+                {
+                    var hasPct = raw.Contains('%', StringComparison.Ordinal);
+                    var s = raw.Replace("%", string.Empty, StringComparison.Ordinal).Trim();
+                    if (double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out d) && double.IsFinite(d))
+                    {
+                        rate = d;
+                        hadPercent = hasPct;
+                        return true;
+                    }
+                }
+            }
+        }
+        rate = 0;
+        hadPercent = false;
+        return false;
+    }
+
+    public static double GetDouble(JsonElement obj, params string[] keys) => GetDouble(obj, 0, keys);
+
+    public static double GetDouble(JsonElement obj, double fallback, params string[] keys)
+    {
+        foreach (var k in keys)
+        {
+            if (!TryGetProp(obj, k, out var v)) continue;
+            if (v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var d))
+                return double.IsFinite(d) ? d : fallback;
+            if (v.ValueKind == JsonValueKind.String)
+            {
+                var s = v.GetString()?.Replace("%", string.Empty, StringComparison.Ordinal).Trim();
+                if (double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out d))
+                    return double.IsFinite(d) ? d : fallback;
+            }
+        }
+        return fallback;
+    }
+
+    private static bool? GetBool(JsonElement obj, params string[] keys)
+    {
+        foreach (var k in keys)
+        {
+            if (!TryGetProp(obj, k, out var v)) continue;
+            if (v.ValueKind == JsonValueKind.True) return true;
+            if (v.ValueKind == JsonValueKind.False) return false;
+            if (v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var n)) return n != 0;
+            if (v.ValueKind == JsonValueKind.String && bool.TryParse(v.GetString(), out var b)) return b;
+        }
+        return null;
+    }
+
+    private static string SanitizeFilePart(string input)
+    {
+        var sb = new StringBuilder(input.Length);
+        foreach (var ch in input)
+            sb.Append(char.IsLetterOrDigit(ch) || ch == '-' || ch == '_' ? ch : '_');
+        return sb.Length > 0 ? sb.ToString() : "unknown";
+    }
+
+    public void Dispose()
+    {
+        _http.Dispose();
+        _gate.Dispose();
+    }
+}
