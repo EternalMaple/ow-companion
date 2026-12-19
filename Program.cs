@@ -122,7 +122,7 @@ internal static class Program
         try
         {
             if (hadTarget) File.Move(target, backup, overwrite: true);
-            File.Move(source, target);
+            File.Copy(source, target, overwrite: true);
         }
         catch
         {
@@ -132,7 +132,12 @@ internal static class Program
         }
         finally
         {
-            if (File.Exists(backup)) File.Delete(backup);
+            try
+            {
+                if (File.Exists(backup)) File.Delete(backup);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
     }
 
@@ -1133,10 +1138,37 @@ internal static class Program
             File.WriteAllText(updateSource, "new-version");
             File.WriteAllText(updateTarget, "old-version");
             ReplaceExecutable(updateSource, updateTarget);
-            if (File.Exists(updateSource) ||
+            if (!File.Exists(updateSource) ||
                 File.ReadAllText(updateTarget) != "new-version" ||
                 File.Exists(updateTarget + ".bak"))
                 throw new InvalidOperationException("Updater replacement smoke test failed.");
+
+            var missingSource = Path.Combine(updateTestDir, "missing.exe");
+            var rollbackThrew = false;
+            try
+            {
+                ReplaceExecutable(missingSource, updateTarget);
+            }
+            catch (FileNotFoundException)
+            {
+                rollbackThrew = true;
+            }
+            if (!rollbackThrew ||
+                File.ReadAllText(updateTarget) != "new-version" ||
+                File.Exists(updateTarget + ".bak"))
+                throw new InvalidOperationException("Updater replacement rollback smoke test failed.");
+
+            var missingUpdatesRemoved = UpdateService.CleanupUpdatesDir(Path.Combine(tempRoot, "no-such-updates-dir"));
+            if (missingUpdatesRemoved != 0)
+                throw new InvalidOperationException($"CleanupUpdatesDir missing dir expected 0, got {missingUpdatesRemoved}");
+
+            var dummyUpdatesDir = Path.Combine(tempRoot, "updates-cleanup-test");
+            Directory.CreateDirectory(dummyUpdatesDir);
+            File.WriteAllBytes(Path.Combine(dummyUpdatesDir, "OWCompanion-Lite.exe"), [1, 2, 3]);
+            File.WriteAllBytes(Path.Combine(dummyUpdatesDir, "stale.download"), [4, 5]);
+            var removedUpdatesCount = UpdateService.CleanupUpdatesDir(dummyUpdatesDir);
+            if (removedUpdatesCount != 2 || Directory.EnumerateFiles(dummyUpdatesDir).Any())
+                throw new InvalidOperationException($"CleanupUpdatesDir failed: removed={removedUpdatesCount}");
 
             Console.WriteLine("SMOKE_TEST_PASSED");
             return 0;

@@ -16,13 +16,46 @@ public sealed class UpdateService : IDisposable
 
     public UpdateService(string? updateDirectory = null)
     {
-        _updateDirectory = updateDirectory ?? Path.Combine(
+        _updateDirectory = updateDirectory ?? GetDefaultUpdatesDir();
+    }
+
+    public static string GetDefaultUpdatesDir() =>
+        Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "OwPotgManager",
             "updates");
+
+    public static int CleanupUpdatesDir(string? customDir = null)
+    {
+        var targetDir = string.IsNullOrWhiteSpace(customDir) ? GetDefaultUpdatesDir() : customDir;
+        if (!Directory.Exists(targetDir)) return 0;
+
+        var removed = 0;
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(targetDir))
+            {
+                try
+                {
+                    File.Delete(file);
+                    removed++;
+                }
+                catch
+                {
+                    // Skip locked or in-use updater executables silently.
+                }
+            }
+        }
+        catch
+        {
+            // Ignore directory enumeration failures.
+        }
+        return removed;
     }
 
-    public string GetCurrentVersion() =>
+    public string GetCurrentVersion() => ReadCurrentVersion();
+
+    private static string ReadCurrentVersion() =>
         NormalizeVersion(Assembly.GetEntryAssembly()?.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion)
         ?? NormalizeVersion(Assembly.GetEntryAssembly()?.GetName().Version?.ToString())
         ?? "0.0.0";
@@ -31,16 +64,20 @@ public sealed class UpdateService : IDisposable
 
     public async Task<UpdateInfo?> CheckLatestAsync(CancellationToken ct = default)
     {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
+        var token = timeoutCts.Token;
+
         using var response = await Http.GetAsync(
             $"https://api.github.com/repos/{Repository}/releases/latest",
             HttpCompletionOption.ResponseHeadersRead,
-            ct);
+            token);
         if (response.StatusCode == HttpStatusCode.NotFound)
             return null;
         response.EnsureSuccessStatusCode();
 
-        await using var stream = await response.Content.ReadAsStreamAsync(ct);
-        using var document = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+        await using var stream = await response.Content.ReadAsStreamAsync(token);
+        using var document = await JsonDocument.ParseAsync(stream, cancellationToken: token);
         var root = document.RootElement;
         var tagName = root.GetProperty("tag_name").GetString()?.Trim() ?? string.Empty;
         var releaseVersion = NormalizeVersion(tagName);
@@ -90,30 +127,33 @@ public sealed class UpdateService : IDisposable
         Directory.CreateDirectory(_updateDirectory);
         var finalPath = Path.Combine(_updateDirectory, release.AssetName);
         var tempPath = finalPath + "." + Path.GetRandomFileName() + ".download";
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromMinutes(10));
+        var token = timeoutCts.Token;
         try
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, release.DownloadUri);
-            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
             response.EnsureSuccessStatusCode();
             var total = response.Content.Headers.ContentLength ?? release.AssetSize;
-            await using var input = await response.Content.ReadAsStreamAsync(ct);
+            await using var input = await response.Content.ReadAsStreamAsync(token);
             await using var output = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024, true);
             var buffer = new byte[128 * 1024];
             long received = 0;
             int read;
-            while ((read = await input.ReadAsync(buffer, ct)) > 0)
+            while ((read = await input.ReadAsync(buffer, token)) > 0)
             {
-                await output.WriteAsync(buffer.AsMemory(0, read), ct);
+                await output.WriteAsync(buffer.AsMemory(0, read), token);
                 received += read;
                 if (total > 0) progress?.Report(Math.Clamp(received * 100d / total, 0, 100));
             }
-            await output.FlushAsync(ct);
+            await output.FlushAsync(token);
 
             var expected = ExtractSha256(release.AssetDigest);
             if (expected.Length == 0)
                 throw new InvalidDataException("Release 未提供更新文件 SHA-256 摘要。");
             await using var verifyStream = File.OpenRead(tempPath);
-            var actual = Convert.ToHexString(await SHA256.HashDataAsync(verifyStream, ct));
+            var actual = Convert.ToHexString(await SHA256.HashDataAsync(verifyStream, token));
             if (!string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("更新文件 SHA-256 校验失败。");
             File.Move(tempPath, finalPath, overwrite: true);
@@ -169,8 +209,10 @@ public sealed class UpdateService : IDisposable
 
     private static HttpClient CreateHttpClient()
     {
-        var client = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
-        client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("OWCompanion", "1.1"));
+        var client = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+        var version = ReadCurrentVersion();
+        if (version == "0.0.0") version = "1.2.0";
+        client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("OWCompanion", version));
         client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
         return client;
     }

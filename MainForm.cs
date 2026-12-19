@@ -51,6 +51,7 @@ public sealed class MainForm : Form
         try
         {
             FfmpegService.CleanupClipboardTempDir();
+            UpdateService.CleanupUpdatesDir();
             _server.Start();
 
             var userDataDir = Path.Combine(
@@ -117,21 +118,29 @@ public sealed class MainForm : Form
                     return;
             }
 
-            using var progressDialog = new UpdatePromptForm(update, downloading: true);
+            using var downloadCts = CancellationTokenSource.CreateLinkedTokenSource(_updateCts.Token);
+            using var progressDialog = new UpdatePromptForm(update, downloading: true, downloadCts: downloadCts);
             progressDialog.Show(this);
             var service = new UpdateService();
             var progress = new Progress<double>(value => progressDialog.SetProgress(value));
-            var downloadedPath = await service.DownloadAsync(update, progress, _updateCts.Token);
-            progressDialog.Close();
+            string downloadedPath;
+            try
+            {
+                downloadedPath = await service.DownloadAsync(update, progress, downloadCts.Token);
+            }
+            finally
+            {
+                progressDialog.CloseWithoutCancel();
+            }
             var currentPath = Environment.ProcessPath;
             if (string.IsNullOrWhiteSpace(currentPath) || !File.Exists(currentPath))
                 throw new InvalidOperationException("无法定位当前程序文件。");
 
             var startInfo = new ProcessStartInfo
             {
-                FileName = currentPath,
+                FileName = downloadedPath,
                 UseShellExecute = true,
-                WorkingDirectory = Path.GetDirectoryName(currentPath)
+                WorkingDirectory = Path.GetDirectoryName(downloadedPath)
             };
             startInfo.ArgumentList.Add("--apply-update");
             startInfo.ArgumentList.Add("--pid");

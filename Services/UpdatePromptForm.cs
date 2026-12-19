@@ -6,9 +6,13 @@ internal sealed class UpdatePromptForm : Form
 {
     private readonly Label _status = new();
     private readonly ProgressBar _progress = new() { Minimum = 0, Maximum = 100, Visible = false };
+    private readonly FlowLayoutPanel _buttons;
+    private readonly CancellationTokenSource? _downloadCts;
+    private bool _allowCloseWithoutCancel;
 
-    public UpdatePromptForm(UpdateInfo update, bool downloading = false)
+    public UpdatePromptForm(UpdateInfo update, bool downloading = false, CancellationTokenSource? downloadCts = null)
     {
+        _downloadCts = downloadCts;
         Text = "发现新版本";
         Width = 520;
         Height = 360;
@@ -47,47 +51,86 @@ internal sealed class UpdatePromptForm : Form
 
         var updateButton = new Button { Text = "立即更新", DialogResult = DialogResult.OK, AutoSize = true };
         var laterButton = new Button { Text = "稍后", DialogResult = DialogResult.Cancel, AutoSize = true };
-        var buttons = new FlowLayoutPanel
+        _buttons = new FlowLayoutPanel
         {
             Dock = DockStyle.Bottom,
             Height = 52,
             FlowDirection = FlowDirection.RightToLeft,
             Padding = new Padding(8)
         };
-        buttons.Controls.Add(laterButton);
-        buttons.Controls.Add(updateButton);
+        _buttons.Controls.Add(laterButton);
+        _buttons.Controls.Add(updateButton);
 
         Controls.Add(summary);
         Controls.Add(_progress);
         Controls.Add(_status);
-        Controls.Add(buttons);
+        Controls.Add(_buttons);
         Controls.Add(title);
         AcceptButton = updateButton;
         CancelButton = laterButton;
         if (downloading)
         {
-            buttons.Visible = false;
-            SetDownloading();
+            ApplyDownloadingState();
         }
+    }
+
+    public void CloseWithoutCancel()
+    {
+        _allowCloseWithoutCancel = true;
+        if (!IsDisposed)
+            Close();
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (!_allowCloseWithoutCancel && e.CloseReason == CloseReason.UserClosing && _downloadCts != null)
+        {
+            try
+            {
+                _downloadCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Cancellation source already disposed.
+            }
+        }
+        base.OnFormClosing(e);
+    }
+
+    private void ApplyDownloadingState()
+    {
+        _buttons.Visible = false;
+        _status.Text = "正在下载更新...";
+        _progress.Visible = true;
+        foreach (var button in _buttons.Controls.OfType<Button>())
+            button.Enabled = false;
     }
 
     public void SetDownloading()
     {
+        if (IsDisposed || !IsHandleCreated) return;
         if (InvokeRequired)
         {
-            BeginInvoke(SetDownloading);
+            BeginInvoke(() =>
+            {
+                if (IsDisposed || !IsHandleCreated) return;
+                ApplyDownloadingState();
+            });
             return;
         }
-        _status.Text = "正在下载更新...";
-        _progress.Visible = true;
-        Controls.OfType<Button>().ToList().ForEach(button => button.Enabled = false);
+        ApplyDownloadingState();
     }
 
     public void SetProgress(double value)
     {
+        if (IsDisposed || !IsHandleCreated) return;
         if (InvokeRequired)
         {
-            BeginInvoke(() => SetProgress(value));
+            BeginInvoke(() =>
+            {
+                if (IsDisposed || !IsHandleCreated) return;
+                SetProgress(value);
+            });
             return;
         }
         _progress.Value = Math.Clamp((int)Math.Round(value), 0, 100);
