@@ -31,6 +31,7 @@ public sealed class LocalApiServer : IDisposable
     private readonly bool _ownsDashenClient;
     private readonly Func<DashenCredential?> _openDashenAuth;
     private readonly Func<CancellationToken, Task<UpdateCheckResult>>? _checkForUpdate;
+    private readonly Action<DashenPlayerWindowRequest>? _openPlayerWindow;
     private readonly HttpListener _listener = new();
     private readonly CancellationTokenSource _cts = new();
     private Task? _listenTask;
@@ -48,7 +49,8 @@ public sealed class LocalApiServer : IDisposable
         DashenCredentialStore? dashenStore = null,
         DashenStatsClient? dashenClient = null,
         Func<DashenCredential?>? openDashenAuth = null,
-        Func<CancellationToken, Task<UpdateCheckResult>>? checkForUpdate = null)
+        Func<CancellationToken, Task<UpdateCheckResult>>? checkForUpdate = null,
+        Action<DashenPlayerWindowRequest>? openPlayerWindow = null)
     {
         _owConfig = owConfig;
         _store = store;
@@ -61,6 +63,7 @@ public sealed class LocalApiServer : IDisposable
         _dashenClient = dashenClient ?? new DashenStatsClient();
         _openDashenAuth = openDashenAuth ?? (() => null);
         _checkForUpdate = checkForUpdate;
+        _openPlayerWindow = openPlayerWindow;
 
         Port = FindFreePort();
         _listener.Prefixes.Add(BaseUrl);
@@ -823,6 +826,44 @@ public sealed class LocalApiServer : IDisposable
                 {
                     var rank = await _dashenClient.QueryProvinceRankAsync(cred, roleType, province, ct);
                     await WriteJsonAsync(res, 200, rank, ct);
+                }
+                catch (DashenApiException ex)
+                {
+                    await WriteJsonAsync(res, MapDashenStatusCode(ex.StatusCode), new { error = ex.Message }, ct);
+                }
+                break;
+            }
+            case ("POST", "/api/dashen/open-player-window"):
+            {
+                var body = await ReadJsonAsync<DashenPlayerWindowRequest>(req, ct);
+                if (body == null ||
+                    (string.IsNullOrWhiteSpace(body.CustomerToken) && string.IsNullOrWhiteSpace(body.BattleTag)))
+                {
+                    await WriteJsonAsync(res, 400, new { error = "请提供有效的 CustomerToken 或 BattleTag。" }, ct);
+                    return;
+                }
+                _openPlayerWindow?.Invoke(body);
+                await WriteJsonAsync(res, 200, new { ok = true }, ct);
+                break;
+            }
+            case ("POST", "/api/dashen/match-ranks"):
+            {
+                var cred = _dashenStore.Load();
+                if (cred == null)
+                {
+                    await WriteJsonAsync(res, 401, new { error = "请先登录网易大神账号后再查询同局段位。" }, ct);
+                    return;
+                }
+                var body = await ReadJsonAsync<DashenMatchRanksRequest>(req, ct);
+                if (body == null)
+                {
+                    await WriteJsonAsync(res, 400, new { error = "查询参数格式错误" }, ct);
+                    return;
+                }
+                try
+                {
+                    var ranksResp = await _dashenClient.QueryMatchRanksAsync(cred, body, ct);
+                    await WriteJsonAsync(res, 200, ranksResp, ct);
                 }
                 catch (DashenApiException ex)
                 {

@@ -341,6 +341,7 @@ internal static class Program
             using var dashenClient = new DashenStatsClient(Path.Combine(tempRoot, "DashenAppData"));
             var exports = new FfmpegService(Path.Combine(tempRoot, "ClipboardExports"));
             var clipboardWrites = new List<string[]>();
+            DashenPlayerWindowRequest? capturedPlayerWindow = null;
             using var server = new LocalApiServer(
                 owConfig,
                 store,
@@ -354,11 +355,12 @@ internal static class Program
                 {
                     Ok = true,
                     HasUpdate = false,
-                    CurrentVersion = "1.2.0",
+                    CurrentVersion = "1.3.0",
                     Edition = "Lite",
-                    LatestVersion = "1.2.0",
-                    Message = "当前已是最新版本（v1.2.0 · Lite）"
-                }));
+                    LatestVersion = "1.3.0",
+                    Message = "当前已是最新版本（v1.3.0 · Lite）"
+                }),
+                openPlayerWindow: req => capturedPlayerWindow = req);
             server.Start();
 
             using var http = new HttpClient();
@@ -379,7 +381,7 @@ internal static class Program
                 var statusRoot = statusDoc.RootElement;
                 var appVersion = statusRoot.GetProperty("appVersion").GetString();
                 var appEdition = statusRoot.GetProperty("appEdition").GetString();
-                if (appVersion != "1.2.0" || appEdition is not ("Lite" or "Full"))
+                if (appVersion != "1.3.0" || appEdition is not ("Lite" or "Full"))
                     throw new InvalidOperationException($"Unexpected appVersion/appEdition in /api/status: {appVersion} / {appEdition}");
             }
 
@@ -393,8 +395,8 @@ internal static class Program
                 var uRoot = updateCheckDoc.RootElement;
                 if (!uRoot.GetProperty("ok").GetBoolean() ||
                     uRoot.GetProperty("hasUpdate").GetBoolean() ||
-                    uRoot.GetProperty("currentVersion").GetString() != "1.2.0" ||
-                    uRoot.GetProperty("message").GetString() != "当前已是最新版本（v1.2.0 · Lite）")
+                    uRoot.GetProperty("currentVersion").GetString() != "1.3.0" ||
+                    uRoot.GetProperty("message").GetString() != "当前已是最新版本（v1.3.0 · Lite）")
                     throw new InvalidOperationException($"POST /api/update/check response unexpected: {updateCheckJson}");
             }
 
@@ -669,13 +671,13 @@ internal static class Program
                     throw new InvalidOperationException($"Unexpected searchBnetAccount Content-Type: {capturedContentType}");
             }
 
-            const string mockFriendsJson = "{\"code\":0,\"data\":{\"customerTokenMap\":{\"111222\":\"tok-friend-1\",\"987654321\":\"tok-self-from-friends\"},\"friendList\":[{\"bnetAccountName\":\"Ally#1001\",\"bnetId\":\"111222\",\"icon\":\"https://img.example/f1.png\",\"title\":\"好友\",\"matchCnt\":25,\"winMatchCnt\":15,\"winRatio\":0.6,\"matchTime\":18,\"maxWinningStreak\":4}]}}";
+            const string mockFriendsJson = "{\"code\":0,\"data\":{\"customerTokenMap\":{\"111222\":\"tok-friend-1\",\"987654321\":\"tok-self-from-friends\"},\"friendList\":[{\"bnetAccountName\":\"Ally#1001\",\"bnetId\":\"111222\",\"icon\":\"https://img.example/f1.png\",\"title\":\"好友\",\"rankInfo\":{\"rank_name\":\"Diamond\",\"rank_sub_tier\":\"2\"},\"matchCnt\":25,\"winMatchCnt\":15,\"winRatio\":0.6,\"matchTime\":18,\"maxWinningStreak\":4}]}}";
             var friendsHandler = new MockDashenHttpHandler((req, _) =>
             {
                 var url = req.RequestUri?.ToString() ?? string.Empty;
                 if (url.Contains("getFriendModule", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (!url.Contains("mode=SportPreset", StringComparison.Ordinal) || !url.Contains("season=24", StringComparison.Ordinal))
+                    if (!url.Contains("mode=SportPreset", StringComparison.Ordinal) || !url.Contains("season=25", StringComparison.Ordinal))
                         throw new InvalidOperationException($"Unexpected getFriendModule query: {url}");
                     return (System.Net.HttpStatusCode.OK, mockFriendsJson);
                 }
@@ -685,11 +687,12 @@ internal static class Program
             using (var friendsClient = new DashenStatsClient(Path.Combine(tempRoot, "FriendsDashen"), friendsHandler))
             {
                 var f1 = friendsClient.QueryFriendsAsync(numericCred, "sport", "", CancellationToken.None).GetAwaiter().GetResult();
-                var f2 = friendsClient.QueryFriendsAsync(numericCred, "sport", "24", CancellationToken.None).GetAwaiter().GetResult();
+                var f2 = friendsClient.QueryFriendsAsync(numericCred, "sport", "25", CancellationToken.None).GetAwaiter().GetResult();
                 if (f1.FromCache || !f2.FromCache || friendsHandler.CallCount != 1 ||
                     f1.Friends.Count != 1 || f1.Friends[0].BattleTag != "Ally#1001" ||
                     f1.Friends[0].CustomerToken != "tok-friend-1" || f1.Friends[0].WinRate != 60.0 ||
-                    f1.Friends[0].PlayTimeSec != 64800 || f1.Friends[0].MaxWinningStreak != 4)
+                    f1.Friends[0].PlayTimeSec != 1080 || f1.Friends[0].MaxWinningStreak != 4 ||
+                    !f1.Friends[0].IsRanked || f1.Friends[0].RankText != "钻石 2")
                     throw new InvalidOperationException("QueryFriendsAsync parsing or cache check failed.");
             }
 
@@ -947,7 +950,7 @@ internal static class Program
 
                 var awards = DashenStatsClient.ParseFriendAwards(faDoc.RootElement);
                 if (awards.Count != 4 ||
-                    awards[0].AwardKey != "matchTime" || awards[0].AwardTitle != "肝帝之王" || awards[0].CustomerToken != "tok-f1" || awards[0].ValueText != "120.5 小时" ||
+                    awards[0].AwardKey != "matchTime" || awards[0].AwardTitle != "肝帝之王" || awards[0].CustomerToken != "tok-f1" || awards[0].ValueText != "2 小时" ||
                     awards[1].AwardKey != "winRatio" || awards[1].AwardTitle != "胜率之星" || awards[1].ValueText != "78.5%" ||
                     awards[2].AwardKey != "maxWinningStreak" || awards[2].AwardTitle != "连胜达人" || awards[2].CustomerToken != "tok-f3" || awards[2].ValueText != "11 连胜" ||
                     awards[3].AwardKey != "rankLevel" || awards[3].AwardTitle != "段位天花板" || awards[3].ValueText != "宗师 2")
@@ -1094,6 +1097,101 @@ internal static class Program
                     hbEdge.Items.Count != 1 || hbEdge.Items[0].UpdatedAtText != "999999999999999999")
                     throw new InvalidOperationException("Regression edge-case (frequentHeroIds object / huge timestamp) failed.");
             }
+
+            // Regression: Iteration 4 (decimal hours gameTime, numeric stat GUIDs, share report numeric dateRange/gameTimeMs,
+            // match player *Max flags, friend rankInfo & minutes, 6v6 historical rank fallback & 24h cache, open-player-window)
+            const string regCardHoursJson = "{\"code\":0,\"data\":{\"battleTag\":\"Hours#1\",\"gameTime\":\"333.74\",\"endorsementLevel\":4}}";
+            const string regGuidStatsJson = "{\"code\":0,\"data\":{\"presetsHeroUseSummaryList\":[{\"heroGuid\":\"207165582859042819\",\"matchSum\":10,\"gameTime\":3600,\"statAveCount\":{\"603482350067646495\":16.2,\"603482350067648392\":5.1,\"603482350067646506\":4.3,\"603482350067647671\":7800,\"603482350067646913\":210,\"603482350067648397\":450},\"statPerTenMinCount\":{\"603482350067646495\":19.5,\"603482350067648392\":6.0,\"603482350067646506\":5.2,\"603482350067647671\":9100,\"603482350067646913\":250,\"603482350067648397\":520}}]}}";
+            using (var rCardDoc = JsonDocument.Parse(regCardHoursJson))
+            using (var rGuidDoc = JsonDocument.Parse(regGuidStatsJson))
+            {
+                var ovGuid = DashenStatsClient.ParsePlayerOverview("Hours#1", "c-h1", "sport", "", rCardDoc.RootElement, rGuidDoc.RootElement, null);
+                if (ovGuid.GameTimeText != "333.7小时" || ovGuid.EndorsementLevel != "4" ||
+                    ovGuid.HeroStats.Count != 1 ||
+                    Math.Abs(ovGuid.HeroStats[0].AveKills - 16.2) > 0.01 ||
+                    Math.Abs(ovGuid.HeroStats[0].AveAssists - 5.1) > 0.01 ||
+                    Math.Abs(ovGuid.HeroStats[0].AveDeaths - 4.3) > 0.01 ||
+                    Math.Abs(ovGuid.HeroStats[0].AveHeroDamage - 7800.0) > 0.1 ||
+                    Math.Abs(ovGuid.HeroStats[0].AveHealing - 210.0) > 0.1 ||
+                    Math.Abs(ovGuid.HeroStats[0].AveResistDamage - 450.0) > 0.1 ||
+                    Math.Abs(ovGuid.HeroStats[0].Per10Kills - 19.5) > 0.01 ||
+                    Math.Abs(ovGuid.HeroStats[0].Per10Assists - 6.0) > 0.01 ||
+                    Math.Abs(ovGuid.HeroStats[0].Per10Deaths - 5.2) > 0.01 ||
+                    Math.Abs(ovGuid.HeroStats[0].Per10HeroDamage - 9100.0) > 0.1 ||
+                    Math.Abs(ovGuid.HeroStats[0].Per10Healing - 250.0) > 0.1 ||
+                    Math.Abs(ovGuid.HeroStats[0].Per10ResistDamage - 520.0) > 0.1)
+                    throw new InvalidOperationException($"Iteration 4 queryCard decimal hours or numeric stat GUID mapping failed: gameTime={ovGuid.GameTimeText}");
+            }
+
+            const string regShareNumJson = "{\"code\":0,\"data\":{\"dateRange\":{\"start\":1797236170878,\"end\":1797840970878},\"overview\":{\"matchSum\":10,\"winSum\":6,\"loseSum\":4,\"gameTimeMs\":7250400},\"heroTop3\":[{\"heroGuid\":\"207165582859042819\",\"matchSum\":5,\"winSum\":3,\"gameTimeSeconds\":2400}],\"partners\":{\"best\":[{\"battleTag\":\"RateOnly#1\",\"games\":10,\"winRate\":0.7}]}}}";
+            using (var rShareDoc = JsonDocument.Parse(regShareNumJson))
+            {
+                var shNum = DashenStatsClient.ParseShareReport(rShareDoc.RootElement, "sport", "preset", "sevenDays");
+                if (!shNum.DateRange.Contains(" ~ ", StringComparison.Ordinal) || shNum.DateRange.Contains("1797", StringComparison.Ordinal) ||
+                    shNum.GameTimeSec != 7250 ||
+                    shNum.HeroTop3.Count != 1 || shNum.HeroTop3[0].PlayTimeSec != 2400 ||
+                    shNum.BestPartners.Count != 1 || shNum.BestPartners[0].Wins != 7 || shNum.BestPartners[0].Losses != 3)
+                    throw new InvalidOperationException($"Iteration 4 ParseShareReport numeric dateRange/gameTimeMs/partner failed: range={shNum.DateRange}, sec={shNum.GameTimeSec}");
+            }
+
+            const string regMatchMaxJson = "{\"code\":0,\"data\":{\"mapName\":\"国王大道\",\"teammateList\":[{\"battleTag\":\"MaxP#1\",\"customerToken\":\"c-max\",\"heroName\":\"Reinhardt\",\"role\":\"tank\",\"killMax\":true,\"heroDamageMax\":true,\"cureMax\":false,\"resistDamageMax\":true,\"damageTaken\":15000,\"healingTaken\":12000}],\"enemyList\":[]}}";
+            using (var rDetDoc = JsonDocument.Parse(regMatchMaxJson))
+            {
+                var detMax = DashenStatsClient.ParseMatchDetail("m-max-1", rDetDoc.RootElement, "sport", "c-max");
+                if (detMax.Allies.Count != 1 || !detMax.Allies[0].KillMax || !detMax.Allies[0].HeroDamageMax ||
+                    detMax.Allies[0].CureMax || !detMax.Allies[0].ResistDamageMax ||
+                    detMax.Allies[0].DamageTaken != 15000 || detMax.Allies[0].HealingTaken != 12000)
+                    throw new InvalidOperationException("Iteration 4 ParseMatchDetail player *Max or taken stats failed.");
+            }
+
+            var rankProbeCalls = 0;
+            var rankHandler = new MockDashenHttpHandler((req, _) =>
+            {
+                var url = req.RequestUri?.ToString() ?? string.Empty;
+                if (url.Contains("queryCountInfo", StringComparison.OrdinalIgnoreCase))
+                {
+                    rankProbeCalls++;
+                    if (url.Contains("season=24", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (url.Contains("token=c-open-fb", StringComparison.OrdinalIgnoreCase))
+                            return (System.Net.HttpStatusCode.OK, "{\"code\":0,\"data\":{\"guideCountData\":[{\"roleType\":\"open\",\"lastRankInfo\":{\"rank_name\":\"Platinum\",\"rank_sub_tier\":5}}]}}");
+                        if (url.Contains("token=c-hero-hit", StringComparison.OrdinalIgnoreCase))
+                            return (System.Net.HttpStatusCode.OK, "{\"code\":0,\"data\":{\"guideCountData\":[{\"roleType\":\"damage\",\"lastRankInfo\":{\"rank_name\":\"Diamond\",\"rank_sub_tier\":2}},{\"roleType\":\"open\",\"lastRankInfo\":{\"rank_name\":\"Gold\",\"rank_sub_tier\":1}}]}}");
+                    }
+                    return (System.Net.HttpStatusCode.OK, "{\"code\":0,\"data\":{\"guideCountData\":[]}}");
+                }
+                return (System.Net.HttpStatusCode.NotFound, "{\"code\":404}");
+            });
+            using (var rankClient = new DashenStatsClient(Path.Combine(tempRoot, "RankProbeDashen"), rankHandler))
+            {
+                var rReq = new DashenMatchRanksRequest
+                {
+                    MatchId = "m-6v6-1",
+                    GameMode = "sport",
+                    Is6v6OrOpen = true,
+                    Players =
+                    [
+                        new DashenMatchRankTargetDto { CustomerToken = "c-open-fb", RoleName = "开放职责", HeroName = "猎空" },
+                        new DashenMatchRankTargetDto { CustomerToken = "c-hero-hit", RoleName = "开放职责", HeroName = "猎空" }
+                    ]
+                };
+                var mr1 = rankClient.QueryMatchRanksAsync(numericCred, rReq, CancellationToken.None).GetAwaiter().GetResult();
+                var callsAfterFirst = rankProbeCalls;
+                var mr2 = rankClient.QueryMatchRanksAsync(numericCred, rReq, CancellationToken.None).GetAwaiter().GetResult();
+                if (mr1.FetchedCount != 2 || mr1.FromCacheCount != 0 ||
+                    !mr1.Ranks.TryGetValue("c-open-fb", out var openRank) || openRank.RankText != "白金 5" || openRank.RankSeason != "24" ||
+                    !mr1.Ranks.TryGetValue("c-hero-hit", out var heroRank) || heroRank.RankText != "钻石 2" || heroRank.RankSeason != "24" ||
+                    mr2.FromCacheCount != 2 || mr2.FetchedCount != 0 || rankProbeCalls != callsAfterFirst)
+                    throw new InvalidOperationException($"Iteration 4 QueryMatchRanksAsync 6v6 fallback or 24h cache failed: fetched={mr1.FetchedCount}, cached2={mr2.FromCacheCount}, calls1={callsAfterFirst}, calls2={rankProbeCalls}");
+            }
+
+            var openWinResp = http.PostAsync(
+                server.BaseUrl + "api/dashen/open-player-window",
+                new StringContent("{\"customerToken\":\"cust-win-1\",\"battleTag\":\"Win#123\",\"gameMode\":\"sport\",\"season\":\"24\"}", Encoding.UTF8, "application/json")).GetAwaiter().GetResult();
+            openWinResp.EnsureSuccessStatusCode();
+            if (capturedPlayerWindow == null || capturedPlayerWindow.CustomerToken != "cust-win-1" ||
+                capturedPlayerWindow.BattleTag != "Win#123" || capturedPlayerWindow.Season != "24")
+                throw new InvalidOperationException("Iteration 4 POST /api/dashen/open-player-window callback capture failed.");
 
             dashenClient.TripBlocked403ForTest();
             if (!dashenClient.GetGuardState().Blocked403)

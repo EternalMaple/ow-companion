@@ -345,6 +345,46 @@ public sealed class DashenPlayerRequest
     public bool Refresh { get; set; }
 }
 
+public sealed class DashenPlayerWindowRequest
+{
+    public string CustomerToken { get; set; } = string.Empty;
+    public string BattleTag { get; set; } = string.Empty;
+    public string GameMode { get; set; } = "sport";
+    [JsonConverter(typeof(FlexibleStringConverter))]
+    public string Season { get; set; } = string.Empty;
+}
+
+public sealed class DashenMatchRankTargetDto
+{
+    public string CustomerToken { get; set; } = string.Empty;
+    public string BnetId { get; set; } = string.Empty;
+    public string RoleName { get; set; } = string.Empty;
+    public string HeroName { get; set; } = string.Empty;
+}
+
+public sealed class DashenMatchRanksRequest
+{
+    public string MatchId { get; set; } = string.Empty;
+    public string GameMode { get; set; } = "sport";
+    public bool Is6v6OrOpen { get; set; }
+    public List<DashenMatchRankTargetDto> Players { get; set; } = new();
+}
+
+public sealed class DashenResolvedRankDto
+{
+    public string RankText { get; set; } = string.Empty;
+    public string RankSeason { get; set; } = string.Empty;
+    public bool IsRanked { get; set; }
+}
+
+public sealed class DashenMatchRanksResponse
+{
+    public Dictionary<string, DashenResolvedRankDto> Ranks { get; set; } = new();
+    public int FromCacheCount { get; set; }
+    public int FetchedCount { get; set; }
+    public string Notice { get; set; } = string.Empty;
+}
+
 public sealed class DashenRoleRankDto
 {
     public string RoleKey { get; set; } = string.Empty; // tank | damage | support | open
@@ -352,6 +392,8 @@ public sealed class DashenRoleRankDto
     public string CurrentRank { get; set; } = "未定级";
     public string PeakRank { get; set; } = "无";
     public bool IsRanked { get; set; }
+    public string RankSeason { get; set; } = string.Empty;
+    public string CoreLabel { get; set; } = string.Empty;
     public int Games { get; set; }
     public int Wins { get; set; }
     public int Losses { get; set; }
@@ -501,8 +543,10 @@ public sealed class DashenPlayerOverview
     public string IconUrl { get; set; } = string.Empty;
     public string Title { get; set; } = string.Empty;
     public string Level { get; set; } = string.Empty;
+    public string EndorsementLevel { get; set; } = string.Empty;
     public string GameTimeText { get; set; } = string.Empty;
     public string Season { get; set; } = string.Empty;
+    public string RankFallbackSeason { get; set; } = string.Empty;
     public string GameMode { get; set; } = "sport";
     public bool HasMore { get; set; }
     public bool FromCache { get; set; }
@@ -527,6 +571,7 @@ public sealed class DashenMatchPlayerDto
     public string HeroIcon { get; set; } = string.Empty;
     public string RoleName { get; set; } = string.Empty;
     public string RankText { get; set; } = "未定级";
+    public string RankSeason { get; set; } = string.Empty;
     public bool IsRanked { get; set; }
     public int Kills { get; set; }
     public int Deaths { get; set; }
@@ -539,6 +584,10 @@ public sealed class DashenMatchPlayerDto
     public int HealingTaken { get; set; }
     public int ObjectiveTimeSec { get; set; }
     public bool IsSelf { get; set; }
+    public bool KillMax { get; set; }
+    public bool HeroDamageMax { get; set; }
+    public bool CureMax { get; set; }
+    public bool ResistDamageMax { get; set; }
     public List<DashenPerkDto> Perks { get; set; } = new();
     public List<string> FriendBnetIds { get; set; } = new();
     public int PartyGroup { get; set; }
@@ -571,6 +620,8 @@ public sealed class DashenFriendDto
     public string CustomerToken { get; set; } = string.Empty;
     public string IconUrl { get; set; } = string.Empty;
     public string Title { get; set; } = string.Empty;
+    public string RankText { get; set; } = string.Empty;
+    public bool IsRanked { get; set; }
     public int MatchCount { get; set; }
     public int WinCount { get; set; }
     public double WinRate { get; set; }
@@ -616,6 +667,7 @@ public sealed class DashenShareHeroTopDto
     public string RoleName { get; set; } = string.Empty;
     public int Games { get; set; }
     public int Wins { get; set; }
+    public int PlayTimeSec { get; set; }
     public double WinRate { get; set; }
     public double AveKills { get; set; }
     public double AveDeaths { get; set; }
@@ -660,6 +712,7 @@ public sealed class DashenShareReportResponse
     public string BattleTag { get; set; } = string.Empty;
     public string IconUrl { get; set; } = string.Empty;
     public int TotalGames { get; set; }
+    public int GameTimeSec { get; set; }
     public int Wins { get; set; }
     public int Losses { get; set; }
     public double WinRate { get; set; }

@@ -1,3 +1,11 @@
+const isPlayerPopupMode = new URLSearchParams(window.location.search).get('view') === 'player';
+if (isPlayerPopupMode && document.body) {
+  document.body.classList.add('player-popup-mode');
+}
+const popupHistory = [];
+let popupReady = false;
+let pendingPopupTarget = null;
+
 const state = {
   activeModule: 'potg',
   status: null,
@@ -1677,8 +1685,8 @@ const statsState = {
   playerReqSeq: 0,
   queryEpoch: 0,
   lastSelfMode: false,
+  loadingRankBackfillIds: new Set(),
   friends: [],
-  friendsAwards: [],
   friendsSort: 'match_cnt',
   friendsSearch: '',
   friendsLoaded: false,
@@ -1691,17 +1699,6 @@ const statsState = {
   reportLoaded: false,
   loadingReport: false,
   reportReqSeq: 0,
-  billboardData: null,
-  billboardLoaded: false,
-  billboardToken: '',
-  loadingBillboard: false,
-  billboardReqSeq: 0,
-  provinceName: '',
-  provinceRoleType: 'preset',
-  provinceData: null,
-  provinceLoaded: false,
-  loadingProvince: false,
-  provinceReqSeq: 0,
   autoRefreshTimer: null,
   cooldownTimer: null
 };
@@ -1724,14 +1721,16 @@ async function dashenApi(url, options = {}) {
 }
 
 function isStatsWorkspaceActive() {
-  return state.activeModule === 'stats' && !document.hidden;
+  return (isPlayerPopupMode || state.activeModule === 'stats') && !document.hidden;
 }
 
 function switchModule(moduleName) {
   hidePotgContextMenu();
-  const target = moduleName === 'stats' ? 'stats' : 'potg';
+  const target = (isPlayerPopupMode || moduleName === 'stats') ? 'stats' : 'potg';
   state.activeModule = target;
-  try { localStorage.setItem(STATS_MODULE_STORAGE_KEY, target); } catch { /* ignore */ }
+  if (!isPlayerPopupMode) {
+    try { localStorage.setItem(STATS_MODULE_STORAGE_KEY, target); } catch { /* ignore */ }
+  }
 
   document.querySelectorAll('#moduleSwitcher .module-tab').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.module === target);
@@ -1741,9 +1740,11 @@ function switchModule(moduleName) {
 
   if (target === 'stats') {
     $('statsQueryNotice').classList.add('hidden');
-    renderStatsHistory();
-    refreshStatsAuthStatus();
-    syncStatsAutoRefresh();
+    if (!isPlayerPopupMode) {
+      renderStatsHistory();
+      refreshStatsAuthStatus();
+      syncStatsAutoRefresh();
+    }
   } else {
     stopStatsAutoRefresh(false);
     stopStatsCooldownTimer();
@@ -1918,26 +1919,24 @@ function renderStatsAuthUi() {
 
   renderStatsAuthBanner();
 
+  const authBox = document.querySelector('.stats-auth-box');
+  if (authBox) {
+    authBox.classList.toggle('is-authorized', Boolean(auth.authorized));
+  }
   const friendsSec = $('statsFriendsSection');
   if (friendsSec) {
-    friendsSec.classList.toggle('hidden', !auth.authorized);
+    friendsSec.classList.toggle('hidden', isPlayerPopupMode || !auth.authorized);
   }
   const quickActions = $('statsEmptyQuickActions');
   if (quickActions) {
-    quickActions.classList.toggle('hidden', !auth.authorized);
+    quickActions.classList.toggle('hidden', isPlayerPopupMode || !auth.authorized);
   }
   if (!auth.authorized) {
     statsState.friends = [];
-    statsState.friendsAwards = [];
     statsState.friendsLoaded = false;
     statsState.reportLoaded = false;
     statsState.reportData = null;
-    statsState.billboardLoaded = false;
-    statsState.billboardData = null;
-    statsState.billboardToken = '';
-    statsState.provinceLoaded = false;
-    statsState.provinceData = null;
-    renderStatsFriends();
+    if (!isPlayerPopupMode) renderStatsFriends();
   }
   if (!statsState.profile) {
     renderStatsResults();
@@ -1955,7 +1954,7 @@ async function refreshStatsAuthStatus() {
     if (auth.blocked403 || (auth.cooldownRemainingSec || 0) > 0) {
       stopStatsAutoRefresh(true);
     }
-    if (auth.authorized && isStatsWorkspaceActive() && !statsState.friendsLoaded && !auth.blocked403 && !(auth.cooldownRemainingSec > 0)) {
+    if (!isPlayerPopupMode && auth.authorized && isStatsWorkspaceActive() && !statsState.friendsLoaded && !auth.blocked403 && !(auth.cooldownRemainingSec > 0)) {
       loadStatsFriends(false);
     }
     if ((auth.cooldownRemainingSec || 0) > 0 && isStatsWorkspaceActive()) {
@@ -2121,6 +2120,7 @@ function resetStatsQueryData(clearProfile = true) {
   statsState.expandedMatchIds.clear();
   statsState.matchDetailCache.clear();
   statsState.loadingDetailIds.clear();
+  statsState.loadingRankBackfillIds.clear();
   statsState.detailErrors.clear();
   statsState.matchResultFilter = 'all';
   statsState.matchRoleFilter = '';
@@ -2153,6 +2153,107 @@ function handleStatsRateLimitError(err) {
   }
 }
 
+function formatSeasonTag(season) {
+  const s = String(season ?? '').trim();
+  if (!s) return '';
+  return /^s/i.test(s) ? s.toUpperCase() : `S${s}`;
+}
+
+function updatePopupBackButton() {
+  const wrap = $('statsPopupBackWrap');
+  if (wrap) {
+    wrap.classList.toggle('hidden', !isPlayerPopupMode || popupHistory.length === 0);
+  }
+}
+
+function applyPopupWindowTarget(target, { pushHistory = false } = {}) {
+  if (!target || typeof target !== 'object') return;
+  if (!popupReady) {
+    pendingPopupTarget = target;
+    return;
+  }
+  const tok = String(target.customerToken || '').trim();
+  const tag = String(target.battleTag || '').trim();
+  if (!tok && !tag) return;
+
+  if (pushHistory && (statsState.customerToken || statsState.battleTag)) {
+    const sameTok = tok && statsState.customerToken && tok === statsState.customerToken;
+    const sameTag = tag && statsState.battleTag && tag.toLowerCase() === statsState.battleTag.toLowerCase();
+    if (!sameTok && !sameTag) {
+      popupHistory.push({
+        customerToken: statsState.customerToken || '',
+        battleTag: statsState.battleTag || '',
+        gameMode: statsState.gameMode || 'sport',
+        season: $('statsSeasonSelect')?.value || ''
+      });
+      if (popupHistory.length > 20) popupHistory.shift();
+    }
+  }
+  updatePopupBackButton();
+
+  if (target.gameMode) {
+    setStatsGameMode(target.gameMode);
+  }
+  if (target.season !== undefined && target.season !== null) {
+    const sel = $('statsSeasonSelect');
+    const sVal = String(target.season).trim();
+    if (sel) {
+      sel.value = sVal && [...sel.options].some(o => o.value === sVal) ? sVal : '';
+    }
+  }
+  $('statsBattleTagInput').value = tag;
+  resetStatsQueryData(true);
+  setStatsSubTab('matches');
+  if (tag) {
+    document.title = `${tag} - 守望先锋战绩`;
+  }
+  queryPlayerStats(1, {
+    append: false,
+    customerTokenOverride: tok,
+    battleTagOverride: tag
+  });
+}
+
+window.__openPlayerWindowTarget = function (target) {
+  applyPopupWindowTarget(target, { pushHistory: false });
+};
+
+async function openPlayerPopupOrNavigate(customerToken, battleTag, { fromPopupNav = true } = {}) {
+  const tag = String(battleTag || '').trim();
+  const tok = String(customerToken || '').trim();
+  if (!tok && !tag) {
+    showToast('该玩家缺少可用的查询标识');
+    return;
+  }
+  if (isPlayerPopupMode) {
+    applyPopupWindowTarget({
+      customerToken: tok,
+      battleTag: tag,
+      gameMode: statsState.gameMode,
+      season: $('statsSeasonSelect')?.value || ''
+    }, { pushHistory: fromPopupNav });
+    return;
+  }
+  try {
+    await dashenApi('/api/dashen/open-player-window', {
+      method: 'POST',
+      body: JSON.stringify({
+        customerToken: tok,
+        battleTag: tag,
+        gameMode: statsState.gameMode || 'sport',
+        season: $('statsSeasonSelect')?.value || ''
+      })
+    });
+    showToast(`已在独立窗口打开 ${tag || '该玩家'}`);
+  } catch (err) {
+    if (err?.status === 404 || err?.status === 405 || err?.status === 501) {
+      queryDashenPlayer(tok, tag);
+    } else {
+      showToast(`打开独立窗口失败：${err.message}`);
+    }
+  }
+}
+
 function queryDashenPlayer(customerToken, battleTag) {
   const tag = String(battleTag || '').trim();
   const tok = String(customerToken || '').trim();
@@ -2162,7 +2263,7 @@ function queryDashenPlayer(customerToken, battleTag) {
   }
   $('statsBattleTagInput').value = tag;
   resetStatsQueryData(true);
-  if (statsState.activeSubtab === 'report' || statsState.activeSubtab === 'billboard') {
+  if (statsState.activeSubtab === 'report') {
     setStatsSubTab('matches');
   }
   queryPlayerStats(1, {
@@ -2174,60 +2275,24 @@ function queryDashenPlayer(customerToken, battleTag) {
 }
 
 function queryPlayerByCustomerToken(customerToken, battleTag) {
-  return queryDashenPlayer(customerToken, battleTag);
+  return openPlayerPopupOrNavigate(customerToken, battleTag);
 }
 
 function renderStatsFriends() {
   const countEl = $('statsFriendsCount');
   const bodyEl = $('statsFriendsBody');
   const toggleBtn = $('btnStatsToggleFriends');
-  const awardsEl = $('statsFriendsAwards');
   const gridEl = $('statsFriendsGrid');
   if (!gridEl) return;
 
   if (bodyEl) bodyEl.classList.toggle('hidden', Boolean(statsState.friendsCollapsed));
   if (toggleBtn) toggleBtn.textContent = statsState.friendsCollapsed ? '展开' : '收起';
 
-  if (awardsEl) {
-    const awards = Array.isArray(statsState.friendsAwards) ? statsState.friendsAwards : [];
-    if (!awards.length) {
-      awardsEl.classList.add('hidden');
-      awardsEl.innerHTML = '';
-    } else {
-      awardsEl.classList.remove('hidden');
-      awardsEl.innerHTML = awards.map(a => {
-        const tag = String(a.battleTag || '').trim() || '-';
-        const token = String(a.customerToken || '').trim();
-        const iconUrl = safeImageUrl(a.iconUrl);
-        const initials = tag.slice(0, 2).toUpperCase();
-        return `
-          <button type="button" class="stats-award-card" data-customer-token="${escapeHtml(token)}" data-battle-tag="${escapeHtml(tag)}" title="点击查询 ${escapeHtml(tag)} 战绩">
-            <div class="stats-friend-avatar-wrap">
-              ${iconUrl ? `<img class="stats-friend-avatar" src="${escapeHtml(iconUrl)}" alt="${escapeHtml(tag)}" onerror="this.classList.add('hidden');this.nextElementSibling?.classList.remove('hidden');" />` : ''}
-              <div class="stats-friend-avatar-fallback ${iconUrl ? 'hidden' : ''}">${escapeHtml(initials)}</div>
-            </div>
-            <div class="stats-friend-info">
-              <div class="stats-award-badge">${escapeHtml(a.awardTitle || '好友之最')}</div>
-              <div class="stats-friend-tag">${escapeHtml(tag)}</div>
-              <div class="stats-award-val">${escapeHtml(a.valueText || '-')}</div>
-            </div>
-          </button>`;
-      }).join('');
-      awardsEl.querySelectorAll('.stats-award-card').forEach(card => {
-        card.onclick = () => {
-          const tok = card.dataset.customerToken || '';
-          const tag = card.dataset.battleTag || '';
-          queryDashenPlayer(tok, tag === '-' ? '' : tag);
-        };
-      });
-    }
-  }
-
   const allFriends = Array.isArray(statsState.friends) ? statsState.friends : [];
   const searchQuery = String($('statsFriendsSearch')?.value ?? statsState.friendsSearch ?? '').trim().toLowerCase();
   const filteredFriends = searchQuery
     ? allFriends.filter(f => {
-      const hay = `${f.battleTag || ''} ${f.name || ''} ${f.nickName || ''} ${f.title || ''}`.toLowerCase();
+      const hay = `${f.battleTag || ''} ${f.name || ''} ${f.nickName || ''}`.toLowerCase();
       return hay.includes(searchQuery);
     })
     : allFriends;
@@ -2259,8 +2324,7 @@ function renderStatsFriends() {
     const l = Number(f.losses) || 0;
     const games = f.games != null ? Number(f.games) : (f.totalGames != null ? Number(f.totalGames) : (f.matchCount != null ? Number(f.matchCount) : (w + l)));
     const wrText = formatWinRate(f.winRate, w, l);
-    const playTimeSec = Number(f.playTimeSec) || 0;
-    const streak = Number(f.maxWinningStreak) || 0;
+    const rankHtml = (f.isRanked && f.rankText) ? renderRankBadge(f.rankText, true) : '';
     const initials = tag.slice(0, 2).toUpperCase();
     return `
       <button type="button" class="stats-friend-card" data-customer-token="${escapeHtml(token)}" data-battle-tag="${escapeHtml(tag)}" title="点击直接查询 ${escapeHtml(tag)} 战绩">
@@ -2269,12 +2333,11 @@ function renderStatsFriends() {
           <div class="stats-friend-avatar-fallback ${iconUrl ? 'hidden' : ''}">${escapeHtml(initials)}</div>
         </div>
         <div class="stats-friend-info">
-          <div class="stats-friend-tag">${escapeHtml(tag)}${f.title ? ` <span class="hint-text">· ${escapeHtml(f.title)}</span>` : ''}</div>
+          <div class="stats-friend-tag">${escapeHtml(tag)}</div>
           <div class="stats-friend-meta">
+            ${rankHtml}
             <span>${escapeHtml(String(Number.isFinite(games) ? games : 0))} 场</span>
             <span>胜率 ${escapeHtml(wrText)}</span>
-            ${playTimeSec > 0 ? `<span>${escapeHtml(formatPlayTimeHoursMin(playTimeSec))}</span>` : ''}
-            ${streak > 0 ? `<span>${escapeHtml(String(streak))}连胜</span>` : ''}
           </div>
         </div>
       </button>`;
@@ -2290,6 +2353,7 @@ function renderStatsFriends() {
 }
 
 async function loadStatsFriends(force = false) {
+  if (isPlayerPopupMode) return;
   if (!statsState.auth?.authorized) {
     if (force) showToast('请先完成网易大神扫码登录或手动填入凭证');
     return;
@@ -2316,9 +2380,7 @@ async function loadStatsFriends(force = false) {
     const data = await dashenApi(`/api/dashen/friends?${qs.toString()}`);
     if (reqId !== statsState.friendsReqSeq || !statsState.auth?.authorized) return;
     const friends = Array.isArray(data) ? data : (Array.isArray(data?.friends) ? data.friends : []);
-    const awards = Array.isArray(data?.awards) ? data.awards : [];
     statsState.friends = friends;
-    statsState.friendsAwards = awards;
     statsState.friendsLoaded = true;
     if (statusEl) {
       statusEl.textContent = data?.notice ? String(data.notice) : `已加载 ${friends.length} 位好友`;
@@ -2417,11 +2479,14 @@ async function queryPlayerStats(targetPage = 1, { append = false, silent = false
       })
     });
 
-    if (reqId !== statsState.playerReqSeq || !statsState.auth?.authorized) return;
+    if (reqId !== statsState.playerReqSeq || (!isPlayerPopupMode && !statsState.auth?.authorized)) return;
 
     const inputChanged = params.queryKey !== getCurrentStatsQueryParams().queryKey;
     if (silent && inputChanged) return;
     statsState.battleTag = data.battleTag || battleTag;
+    if (isPlayerPopupMode && statsState.battleTag) {
+      document.title = `${statsState.battleTag} - 守望先锋战绩`;
+    }
     if (!inputChanged && statsState.battleTag) $('statsBattleTagInput').value = statsState.battleTag;
     setStatsGameMode(data.gameMode || params.gameMode);
     const resolvedSeason = data.season ?? params.season;
@@ -2434,11 +2499,7 @@ async function queryPlayerStats(targetPage = 1, { append = false, silent = false
       }
     }
     statsState.lastQueryKey = `${statsState.battleTag}|${statsState.gameMode}|${statsState.season ?? ''}`;
-    const nextToken = data.customerToken || customerToken || '';
-    if (statsState.billboardToken !== nextToken) {
-      statsState.billboardLoaded = false;
-    }
-    statsState.customerToken = nextToken;
+    statsState.customerToken = data.customerToken || customerToken || '';
     if (!append) {
       statsState.profile = data;
       statsState.heroStats = Array.isArray(data.heroStats) ? data.heroStats : [];
@@ -2458,7 +2519,7 @@ async function queryPlayerStats(targetPage = 1, { append = false, silent = false
       statsState.hasMore = Boolean(data.hasMore);
     }
 
-    if (!silent && statsState.battleTag) {
+    if (!silent && !isPlayerPopupMode && statsState.battleTag) {
       saveStatsHistory(statsState.battleTag);
     }
 
@@ -2486,7 +2547,7 @@ async function queryPlayerStats(targetPage = 1, { append = false, silent = false
 }
 
 function setStatsSubTab(tab) {
-  const validTabs = ['matches', 'heroes', 'report', 'billboard'];
+  const validTabs = isPlayerPopupMode ? ['matches', 'heroes'] : ['matches', 'heroes', 'report'];
   const target = validTabs.includes(tab) ? tab : 'matches';
   statsState.activeSubtab = target;
   document.querySelectorAll('#statsSubTabs .stats-subtab').forEach(btn => {
@@ -2495,32 +2556,15 @@ function setStatsSubTab(tab) {
   $('statsMatchesPane').classList.toggle('hidden', target !== 'matches');
   $('statsHeroesPane').classList.toggle('hidden', target !== 'heroes');
   $('statsReportPane')?.classList.toggle('hidden', target !== 'report');
-  $('statsBillboardPane')?.classList.toggle('hidden', target !== 'billboard');
   $('statsMatchCountHint').classList.toggle('hidden', target !== 'matches');
 
-  if (target === 'report') {
+  if (target === 'report' && !isPlayerPopupMode) {
     if (!statsState.auth?.authorized) {
       renderStatsShareReport();
     } else if (!statsState.reportLoaded) {
       loadDashenShareReport(false);
     } else {
       renderStatsShareReport();
-    }
-  } else if (target === 'billboard') {
-    if (!statsState.auth?.authorized) {
-      renderStatsHeroBillboard();
-      renderStatsProvinceRank();
-    } else {
-      if (!statsState.billboardLoaded || statsState.billboardToken !== (statsState.customerToken || '')) {
-        loadDashenHeroBillboard(false);
-      } else {
-        renderStatsHeroBillboard();
-      }
-      if (!statsState.provinceLoaded) {
-        loadDashenProvinceRank(false);
-      } else {
-        renderStatsProvinceRank();
-      }
     }
   }
 }
@@ -2539,165 +2583,6 @@ function matchCanonicalRole(roleRanks, canonical) {
   return null;
 }
 
-function renderOverviewInsights(p) {
-  const grid = $('statsOverviewInsightsGrid');
-  const benchEl = $('statsBenchmarkCard');
-  const metaEl = $('statsMetaInsightsCard');
-  if (!grid || !benchEl || !metaEl) return;
-
-  const summary = p?.summary;
-  const recentForm = p?.recentForm;
-  const frequentHeroes = Array.isArray(p?.frequentHeroes) ? p.frequentHeroes : [];
-  const provinceRanks = Array.isArray(p?.provinceRanks) ? p.provinceRanks : [];
-  const socialStats = p?.socialStats && typeof p.socialStats === 'object' ? p.socialStats : null;
-
-  const hasSummary = Boolean(summary && (summary.matchSum > 0 || summary.aveKill > 0 || summary.aveHeroDamage > 0 || summary.maxKill > 0));
-  const hasRecent = Boolean(recentForm && (recentForm.roleName || recentForm.winRate != null || recentForm.aveKill > 0));
-  const socialEntries = socialStats ? Object.entries(socialStats) : [];
-
-  if (!hasSummary && !hasRecent && !frequentHeroes.length && !provinceRanks.length && !socialEntries.length) {
-    grid.classList.add('hidden');
-    benchEl.innerHTML = '';
-    metaEl.innerHTML = '';
-    return;
-  }
-
-  grid.classList.remove('hidden');
-
-  if (!hasSummary) {
-    benchEl.innerHTML = `<div class="stats-insights-title">同段位基准对比</div><div class="hint-text">暂无场均基准数据</div>`;
-  } else {
-    const pDeath = Number(summary.aveDeath) || 0;
-    const sDeath = Number(summary.serverDeath) || 0;
-    const hasBench = [summary.serverKill, summary.serverDeath, summary.serverDamage, summary.serverCure, summary.serverResistDamage].some(v => Number(v) > 0);
-    const axes = [
-      { label: '消灭', pVal: Number(summary.aveKill) || 0, sVal: Number(summary.serverKill) || 0, fmt: v => v.toFixed(1) },
-      { label: '输出', pVal: Number(summary.aveHeroDamage) || 0, sVal: Number(summary.serverDamage) || 0, fmt: formatNumber },
-      { label: '治疗', pVal: Number(summary.aveCure) || 0, sVal: Number(summary.serverCure) || 0, fmt: formatNumber },
-      { label: '抵挡', pVal: Number(summary.aveResistDamage) || 0, sVal: Number(summary.serverResistDamage) || 0, fmt: formatNumber },
-      { label: '生存', pVal: Math.max(0, 10 - pDeath), sVal: hasBench ? Math.max(0, 10 - sDeath) : 0, fmt: () => `${pDeath.toFixed(1)}死`, sFmt: () => (hasBench ? `${sDeath.toFixed(1)}死` : '-') }
-    ];
-    const cx = 120;
-    const cy = 108;
-    const radius = 66;
-    const getPt = (idx, ratio) => {
-      const ang = -Math.PI / 2 + (idx * 2 * Math.PI) / 5;
-      return [cx + Math.cos(ang) * radius * ratio, cy + Math.sin(ang) * radius * ratio];
-    };
-    const ringPolys = [0.33, 0.66, 1].map(r => {
-      const pts = axes.map((_, i) => getPt(i, r).map(n => n.toFixed(1)).join(',')).join(' ');
-      return `<polygon points="${pts}" fill="none" stroke="#25324a" stroke-width="1" />`;
-    }).join('');
-    const axisLines = axes.map((a, i) => {
-      const [x2, y2] = getPt(i, 1);
-      const [lx, ly] = getPt(i, 1.24);
-      return `
-        <line x1="${cx}" y1="${cy}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="#25324a" stroke-width="1" />
-        <text x="${lx.toFixed(1)}" y="${(ly + 4).toFixed(1)}" text-anchor="middle" fill="#9fb0c9" font-size="11" font-weight="600">${escapeHtml(a.label)}</text>`;
-    }).join('');
-    const pPts = [];
-    const sPts = [];
-    axes.forEach((a, i) => {
-      const maxScale = Math.max(a.pVal, a.sVal, 1) * 1.15;
-      const pR = Math.min(1, Math.max(0.06, a.pVal / maxScale));
-      const sR = Math.min(1, Math.max(0.06, a.sVal / maxScale));
-      pPts.push(getPt(i, pR).map(n => n.toFixed(1)).join(','));
-      sPts.push(getPt(i, sR).map(n => n.toFixed(1)).join(','));
-    });
-
-    const rowsHtml = axes.map(a => {
-      const diff = a.pVal - a.sVal;
-      const pct = a.sVal > 0 ? (diff / a.sVal) * 100 : 0;
-      const cls = Math.abs(pct) < 1 ? 'neu' : (diff > 0 ? 'pos' : 'neg');
-      const deltaText = a.sVal > 0 ? `${diff >= 0 ? '+' : ''}${pct.toFixed(0)}%` : '-';
-      const pStr = a.fmt(a.pVal);
-      const sStr = a.sFmt ? a.sFmt(a.sVal) : a.fmt(a.sVal);
-      return `
-        <div class="stats-bench-row">
-          <span class="stats-bench-label">${escapeHtml(a.label)}</span>
-          <span class="stats-bench-vals">${escapeHtml(pStr)} <span>/ 均 ${escapeHtml(sStr)}</span></span>
-          <span class="stats-bench-delta ${cls}">${escapeHtml(deltaText)}</span>
-        </div>`;
-    }).join('');
-
-    benchEl.innerHTML = `
-      <div class="stats-insights-title">
-        <span>同段位基准对比</span>
-        <span class="hint-text">橙色: 本人场均${hasBench ? ' · 虚线: 同段位均值' : ''}</span>
-      </div>
-      <div class="stats-radar-wrap">
-        <svg viewBox="0 0 240 210" class="stats-radar-svg" aria-label="五维基准雷达图">
-          ${ringPolys}
-          ${axisLines}
-          ${hasBench ? `<polygon points="${sPts.join(' ')}" fill="rgba(56, 189, 248, 0.12)" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="4 3" />` : ''}
-          <polygon points="${pPts.join(' ')}" fill="rgba(249, 158, 26, 0.24)" stroke="#f99e1a" stroke-width="2" />
-        </svg>
-        <div class="stats-bench-rows">${rowsHtml}</div>
-      </div>
-      <div class="stats-record-strip">
-        <span>赛季单局最高：</span>
-        <span class="stats-meta-chip">消灭 <strong>${escapeHtml(formatNumber(summary.maxKill ?? 0))}</strong></span>
-        <span class="stats-meta-chip">伤害 <strong>${escapeHtml(formatNumber(summary.maxDamage ?? 0))}</strong></span>
-        <span class="stats-meta-chip">治疗 <strong>${escapeHtml(formatNumber(summary.maxCure ?? 0))}</strong></span>
-        <span class="stats-meta-chip">抵挡 <strong>${escapeHtml(formatNumber(summary.maxResistDamage ?? 0))}</strong></span>
-      </div>`;
-  }
-
-  const metaBlocks = [];
-  if (hasRecent) {
-    const rfWins = recentForm.wins != null ? Number(recentForm.wins) : undefined;
-    const rfLosses = recentForm.losses != null ? Number(recentForm.losses) : (rfWins !== undefined && recentForm.games != null ? Math.max(0, Number(recentForm.games) - rfWins) : undefined);
-    const rfWr = formatWinRate(recentForm.winRate, rfWins, rfLosses, true);
-    metaBlocks.push(`
-      <div class="stats-meta-block">
-        <div class="stats-meta-label">近期状态${recentForm.roleName ? ` (${escapeHtml(recentForm.roleName)})` : ''}</div>
-        <div class="stats-meta-chips">
-          <span class="stats-meta-chip">胜率 <strong>${escapeHtml(rfWr)}</strong></span>
-          <span class="stats-meta-chip">场均消灭 <strong>${escapeHtml((Number(recentForm.aveKill) || 0).toFixed(1))}</strong></span>
-          <span class="stats-meta-chip">场均助攻 <strong>${escapeHtml((Number(recentForm.aveAssist) || 0).toFixed(1))}</strong></span>
-          <span class="stats-meta-chip">场均伤害 <strong>${escapeHtml(formatNumber(recentForm.aveDamage ?? 0))}</strong></span>
-          <span class="stats-meta-chip">场均治疗 <strong>${escapeHtml(formatNumber(recentForm.aveCure ?? 0))}</strong></span>
-          <span class="stats-meta-chip">场均抵挡 <strong>${escapeHtml(formatNumber(recentForm.aveResistDamage ?? 0))}</strong></span>
-        </div>
-      </div>`);
-  }
-  if (frequentHeroes.length) {
-    metaBlocks.push(`
-      <div class="stats-meta-block">
-        <div class="stats-meta-label">常用英雄</div>
-        <div class="stats-meta-chips">
-          ${frequentHeroes.map(h => `<span class="stats-meta-chip"><strong>${escapeHtml(h.heroName || '-')}</strong>${h.roleName ? ` · ${escapeHtml(h.roleName)}` : ''}</span>`).join('')}
-        </div>
-      </div>`);
-  }
-  if (provinceRanks.length) {
-    metaBlocks.push(`
-      <div class="stats-meta-block">
-        <div class="stats-meta-label">地区 / 战区榜</div>
-        <div class="stats-meta-chips">
-          ${provinceRanks.map(r => {
-            const area = [r.province, r.areaName].filter(Boolean).join('');
-            const rankPart = r.rankNum ? `#${r.rankNum}` : '';
-            const titlePart = r.title ? ` (${r.title})` : '';
-            return `<span class="stats-meta-chip">${escapeHtml(area || '战区')} · <strong>${escapeHtml(r.heroName || '-')}</strong> ${escapeHtml(rankPart)}${escapeHtml(titlePart)}</span>`;
-          }).join('')}
-        </div>
-      </div>`);
-  }
-  if (socialEntries.length) {
-    metaBlocks.push(`
-      <div class="stats-meta-block">
-        <div class="stats-meta-label">社交 / 认可</div>
-        <div class="stats-meta-chips">
-          ${socialEntries.map(([k, v]) => `<span class="stats-meta-chip">${escapeHtml(k)} <strong>${escapeHtml(formatNumber(v))}</strong></span>`).join('')}
-        </div>
-      </div>`);
-  }
-  metaEl.innerHTML = `
-    <div class="stats-insights-title">近期状态与高光标签</div>
-    ${metaBlocks.join('') || '<div class="hint-text">暂无更多标签数据</div>'}`;
-}
-
 function renderStatsResults() {
   const p = statsState.profile;
   const overviewNoticeEl = $('statsOverviewNotice');
@@ -2706,11 +2591,9 @@ function renderStatsResults() {
       overviewNoticeEl.textContent = '';
       overviewNoticeEl.classList.add('hidden');
     }
-    const insightsGrid = $('statsOverviewInsightsGrid');
-    if (insightsGrid) insightsGrid.classList.add('hidden');
     $('statsProfileSection').classList.add('hidden');
     $('statsEmptyPlaceholder').classList.remove('hidden');
-    const canBrowseSubtabs = Boolean(statsState.auth?.authorized);
+    const canBrowseSubtabs = !isPlayerPopupMode && Boolean(statsState.auth?.authorized);
     $('statsDetailsSection').classList.toggle('hidden', !canBrowseSubtabs);
     if (canBrowseSubtabs) {
       $('statsSubtabMatchCount').textContent = '0';
@@ -2766,16 +2649,19 @@ function renderStatsResults() {
   }
 
   const levelEl = $('statsPlayerLevel');
-  if (p.level !== null && p.level !== undefined && p.level !== '') {
-    levelEl.textContent = `Lv.${p.level}`;
+  const levelVal = p.endorsementLevel || p.level;
+  if (levelVal !== null && levelVal !== undefined && levelVal !== '') {
+    levelEl.textContent = `赞赏 Lv.${levelVal}`;
     levelEl.classList.remove('hidden');
   } else {
     levelEl.classList.add('hidden');
   }
 
   const timeEl = $('statsPlayerGameTime');
-  if (p.gameTimeText) {
-    timeEl.textContent = `游戏时长 ${p.gameTimeText}`;
+  const gt = String(p.gameTimeText || '').trim();
+  if (gt) {
+    const gtDisplay = /小时|h|m|分|秒/i.test(gt) ? gt : `${gt}小时`;
+    timeEl.textContent = `游戏时长 ${gtDisplay}`;
     timeEl.classList.remove('hidden');
   } else {
     timeEl.classList.add('hidden');
@@ -2811,11 +2697,25 @@ function renderStatsResults() {
   $('statsRoleRanksWrap').classList.toggle('is-leisure', isLeisure);
   $('statsRoleModeNote').classList.toggle('hidden', !isLeisure);
 
+  const fallbackNoteEl = $('statsRoleFallbackNote');
+  if (fallbackNoteEl) {
+    const fbSeason = String(p.rankFallbackSeason || '').trim();
+    if (fbSeason && !isLeisure) {
+      const cleanSeason = fbSeason.replace(/^s/i, '');
+      fallbackNoteEl.textContent = `当前赛季暂无排位定级，以下为最近排位记录（第 ${cleanSeason} 赛季）`;
+      fallbackNoteEl.classList.remove('hidden');
+    } else {
+      fallbackNoteEl.textContent = '';
+      fallbackNoteEl.classList.add('hidden');
+    }
+  }
+
   const ranks = Array.isArray(p.roleRanks) ? p.roleRanks : [];
   $('statsRoleRanksGrid').innerHTML = CANONICAL_COMP_ROLES.map(role => {
     const r = matchCanonicalRole(ranks, role);
     const hasRank = Boolean(r && r.isRanked !== false && r.currentRank);
     const curRankText = hasRank ? r.currentRank : '未定级';
+    const seasonTag = hasRank && r?.rankSeason ? formatSeasonTag(r.rankSeason) : '';
     const peakText = r?.peakRank || '-';
     const w = Number(r?.wins) || 0;
     const l = Number(r?.losses) || 0;
@@ -2824,6 +2724,7 @@ function renderStatsResults() {
     const kdaNum = Number(r?.kda);
     const maxStreak = Number(r?.maxWinStreak);
     const coreCnt = Number(r?.coreCount);
+    const coreLabel = String(r?.coreLabel || '').trim();
     return `
       <div class="stats-role-card ${role.cls}">
         <div class="stats-role-head">
@@ -2831,17 +2732,18 @@ function renderStatsResults() {
           ${Number.isFinite(kdaNum) && kdaNum > 0 ? `<span class="stats-role-kda">KDA ${escapeHtml(kdaNum.toFixed(2))}</span>` : ''}
           <span class="stats-role-winrate">胜率 ${escapeHtml(wrText)}</span>
         </div>
-        <div class="stats-role-cur ${hasRank ? '' : 'unranked'}">${escapeHtml(curRankText)}</div>
+        <div class="stats-role-cur ${hasRank ? '' : 'unranked'}">
+          <span>${escapeHtml(curRankText)}</span>
+          ${seasonTag ? `<span class="stats-rank-season-tag">${escapeHtml(seasonTag)}</span>` : ''}
+        </div>
         <div class="stats-role-meta">
           <span>最高：<strong>${escapeHtml(peakText)}</strong></span>
           <span>${escapeHtml(String(g))} 场 (${escapeHtml(String(w))}W / ${escapeHtml(String(l))}L)</span>
           ${Number.isFinite(maxStreak) && maxStreak > 0 ? `<span>最高连胜 <strong>${escapeHtml(String(maxStreak))}</strong></span>` : ''}
-          ${Number.isFinite(coreCnt) && coreCnt > 0 ? `<span>核心 <strong>${escapeHtml(String(coreCnt))}</strong></span>` : ''}
+          ${coreLabel && Number.isFinite(coreCnt) && coreCnt > 0 ? `<span>${escapeHtml(coreLabel)} <strong>${escapeHtml(formatNumber(coreCnt))}</strong></span>` : ''}
         </div>
       </div>`;
   }).join('');
-
-  renderOverviewInsights(p);
 
   $('statsSubtabMatchCount').textContent = String(matches.length);
   $('statsSubtabHeroCount').textContent = String(statsState.heroStats.length);
@@ -2851,49 +2753,101 @@ function renderStatsResults() {
   setStatsSubTab(statsState.activeSubtab);
 }
 
-function renderTeamTableHtml(title, cls, players) {
+const PARTY_CIRCLED_NUMS = ['①', '②', '③', '④', '⑤', '⑥'];
+
+function groupPlayersByParty(players) {
   const list = Array.isArray(players) ? players : [];
-  const rows = list.length
-    ? list.map(pl => {
+  const partyMap = new Map();
+  const solos = [];
+  for (const pl of list) {
+    const pg = Number(pl?.partyGroup) || 0;
+    if (pg > 0) {
+      if (!partyMap.has(pg)) partyMap.set(pg, []);
+      partyMap.get(pg).push(pl);
+    } else {
+      solos.push(pl);
+    }
+  }
+  const orderedGroups = [...partyMap.entries()].sort((a, b) => a[0] - b[0]);
+  const rows = [];
+  let displayGroupIdx = 0;
+  for (const [, members] of orderedGroups) {
+    if (members.length >= 2) {
+      const circle = PARTY_CIRCLED_NUMS[displayGroupIdx] || `#${displayGroupIdx + 1}`;
+      const colorIdx = (displayGroupIdx % 4) + 1;
+      displayGroupIdx++;
+      const labelRowIdx = members.length === 2 ? 0 : Math.floor((members.length - 1) / 2);
+      members.forEach((pl, i) => {
+        const posCls = i === 0 ? 'party-pos-top' : (i === members.length - 1 ? 'party-pos-bot' : 'party-pos-mid');
+        rows.push({
+          pl,
+          partyMeta: {
+            colorIdx,
+            posCls,
+            size: members.length,
+            label: i === labelRowIdx ? `${circle} ${members.length}排` : ''
+          }
+        });
+      });
+    } else {
+      for (const pl of members) {
+        rows.push({ pl, partyMeta: null });
+      }
+    }
+  }
+  for (const pl of solos) {
+    rows.push({ pl, partyMeta: null });
+  }
+  return rows;
+}
+
+function renderTeamTableHtml(title, cls, players) {
+  const grouped = groupPlayersByParty(players);
+  const rows = grouped.length
+    ? grouped.map(({ pl, partyMeta }) => {
+      const partyCellHtml = partyMeta
+        ? `<div class="stats-party-connector party-${partyMeta.colorIdx} ${partyMeta.posCls}" title="${partyMeta.size}人开黑">
+             ${partyMeta.label ? `<span class="stats-party-label">${escapeHtml(partyMeta.label)}</span>` : ''}
+           </div>`
+        : '<span class="stats-party-solo">·</span>';
       const tagText = pl.battleTag || '-';
       const tokenAttr = pl.customerToken ? ` data-customer-token="${escapeHtml(pl.customerToken)}"` : '';
       const tagAttr = pl.battleTag ? ` data-battle-tag="${escapeHtml(pl.battleTag)}"` : '';
+      const playerTitle = isPlayerPopupMode ? '点击在当前窗口查看该玩家战绩' : '点击在独立窗口查看该玩家战绩';
       const playerCell = (pl.customerToken || pl.battleTag)
-        ? `<button type="button" class="stats-player-link"${tokenAttr}${tagAttr} title="点击查询该玩家战绩">${escapeHtml(tagText)}</button>${pl.isSelf ? ' <span class="hint-text">(我)</span>' : ''}`
+        ? `<button type="button" class="stats-player-link"${tokenAttr}${tagAttr} title="${playerTitle}">${escapeHtml(tagText)}</button>${pl.isSelf ? ' <span class="hint-text">(我)</span>' : ''}`
         : `${escapeHtml(tagText)}${pl.isSelf ? ' (我)' : ''}`;
-      const partyNum = Number(pl.partyGroup) || 0;
-      const partyBadge = partyNum > 0
-        ? `<span class="stats-party-badge party-${Math.min(4, partyNum)}">开黑#${escapeHtml(String(partyNum))}</span>`
-        : '';
       const heroRole = pl.roleName ? `${pl.heroName || '-'} · ${pl.roleName}` : (pl.heroName || '-');
       const heroIcon = safeImageUrl(pl.heroIcon);
-      const perks = Array.isArray(pl.perks) ? pl.perks : [];
-      const perksHtml = perks.length
-        ? `<div class="stats-perk-list">${perks.map(pk => `<span class="stats-perk-chip">Lv.${escapeHtml(String(pk.level ?? ''))} ${escapeHtml(pk.name || pk.guid || '')}</span>`).join('')}</div>`
-        : '';
+      const rankSeasonTag = pl.rankSeason ? `<span class="stats-rank-season-tag">${escapeHtml(formatSeasonTag(pl.rankSeason))}</span>` : '';
+      const rankCellHtml = pl.isRanked
+        ? `${renderRankBadge(pl.rankText, true)}${rankSeasonTag}`
+        : '<span class="rank-badge tier-unranked">未定级</span>';
+      const killsHtml = pl.killMax
+        ? `<span class="stats-val-max" title="全场最高">${escapeHtml(String(pl.kills ?? 0))}</span>`
+        : escapeHtml(String(pl.kills ?? 0));
       return `
         <tr class="${pl.isSelf ? 'stats-self-row' : ''}">
-          <td>${playerCell}${partyBadge}</td>
+          <td class="stats-party-cell">${partyCellHtml}</td>
+          <td>${playerCell}</td>
           <td>
-            <div class="stats-detail-hero-cell">
-              <div class="stats-detail-hero-main">
-                ${heroIcon ? `<img class="stats-detail-hero-icon" src="${escapeHtml(heroIcon)}" alt="${escapeHtml(pl.heroName || '')}" onerror="this.style.display='none'" />` : ''}
-                <span>${escapeHtml(heroRole)}</span>
-              </div>
-              ${perksHtml}
+            <div class="stats-detail-hero-main">
+              ${heroIcon ? `<img class="stats-detail-hero-icon" src="${escapeHtml(heroIcon)}" alt="${escapeHtml(pl.heroName || '')}" onerror="this.style.display='none'" />` : ''}
+              <span>${escapeHtml(heroRole)}</span>
             </div>
           </td>
-          <td>${renderRankBadge(pl.rankText, pl.isRanked)}</td>
-          <td>${escapeHtml(String(pl.kills ?? 0))} / ${escapeHtml(String(pl.assists ?? 0))} / ${escapeHtml(String(pl.deaths ?? 0))}</td>
+          <td>${rankCellHtml}</td>
+          <td>${killsHtml} / ${escapeHtml(String(pl.assists ?? 0))} / ${escapeHtml(String(pl.deaths ?? 0))}</td>
           <td>${escapeHtml(formatNumber(pl.finalHits ?? 0))}</td>
-          <td>${escapeHtml(formatNumber(pl.heroDamage ?? 0))}</td>
-          <td>${escapeHtml(formatNumber(pl.healing ?? 0))}</td>
-          <td>${escapeHtml(formatNumber(pl.resistDamage ?? 0))}</td>
+          <td${pl.heroDamageMax ? ' class="stats-val-max" title="全场最高"' : ''}>${escapeHtml(formatNumber(pl.heroDamage ?? 0))}</td>
+          <td${pl.cureMax ? ' class="stats-val-max" title="全场最高"' : ''}>${escapeHtml(formatNumber(pl.healing ?? 0))}</td>
+          <td${pl.resistDamageMax ? ' class="stats-val-max" title="全场最高"' : ''}>${escapeHtml(formatNumber(pl.resistDamage ?? 0))}</td>
           <td>${escapeHtml(formatNumber(pl.damageTaken ?? 0))}</td>
+          <td>${escapeHtml(formatNumber(pl.healingTaken ?? 0))}</td>
           <td>${escapeHtml(formatObjectiveSec(pl.objectiveTimeSec ?? 0))}</td>
         </tr>`;
     }).join('')
-    : '<tr><td colspan="10" class="hint-text">暂无阵容明细</td></tr>';
+    : '<tr><td colspan="12" class="hint-text">暂无阵容明细</td></tr>';
   return `
     <div class="stats-team-box">
       <div class="stats-team-title ${cls}">${escapeHtml(title)}</div>
@@ -2901,13 +2855,112 @@ function renderTeamTableHtml(title, cls, players) {
         <table class="stats-detail-table">
           <thead>
             <tr>
-              <th>玩家</th><th>英雄 / 职责</th><th>段位</th><th>消灭/助攻/死亡</th><th>最后一击</th><th>输出伤害</th><th>治疗量</th><th>伤害抵挡</th><th>承受伤害</th><th>目标点时间</th>
+              <th class="stats-party-th">组排</th><th>玩家</th><th>英雄</th><th>段位</th><th>消灭/助攻/死亡</th><th>最后一击</th><th>输出伤害</th><th>治疗量</th><th>伤害抵挡</th><th>受到伤害</th><th>受到治疗</th><th>目标时间</th>
             </tr>
           </thead>
           <tbody>${rows}</tbody>
         </table>
       </div>
     </div>`;
+}
+
+function getUnrankedPlayersWithToken(detail) {
+  const all = [...(Array.isArray(detail?.allies) ? detail.allies : []), ...(Array.isArray(detail?.enemies) ? detail.enemies : [])];
+  return all.filter(pl => !pl.isRanked && String(pl?.customerToken || '').trim());
+}
+
+async function backfillMatchRanks(matchId) {
+  const id = String(matchId);
+  if (statsState.loadingRankBackfillIds.has(id)) return;
+  const m = statsState.matches.find(x => String(x.matchId) === id);
+  const mode = m?.gameMode || statsState.gameMode;
+  const cacheKey = `${statsState.customerToken || 'self'}|${id}|${mode}`;
+  const detail = statsState.matchDetailCache.get(cacheKey);
+  if (!detail) return;
+
+  const unranked = getUnrankedPlayersWithToken(detail);
+  if (!unranked.length) {
+    showToast('本局没有可补查历史段位的玩家');
+    return;
+  }
+
+  const alliesLen = Array.isArray(detail.allies) ? detail.allies.length : 0;
+  const enemiesLen = Array.isArray(detail.enemies) ? detail.enemies.length : 0;
+  const modeDisplay = detail.gameModeZh || detail.gameMode || mode;
+  const is6v6OrOpen = (alliesLen + enemiesLen > 10) || /开放|6v6/i.test(String(modeDisplay || ''));
+
+  const epoch = statsState.queryEpoch;
+  statsState.loadingRankBackfillIds.add(id);
+  renderStatsMatchList();
+
+  try {
+    const res = await dashenApi('/api/dashen/match-ranks', {
+      method: 'POST',
+      body: JSON.stringify({
+        matchId: id,
+        gameMode: mode,
+        is6v6OrOpen,
+        players: unranked.map(pl => ({
+          customerToken: pl.customerToken,
+          bnetId: pl.bnetId || '',
+          roleName: pl.roleName || '',
+          heroName: pl.heroName || ''
+        }))
+      })
+    });
+    if (epoch !== statsState.queryEpoch) return;
+    const latestDetail = statsState.matchDetailCache.get(cacheKey);
+    if (!latestDetail) return;
+
+    const rawRanks = res?.ranks;
+    const byToken = new Map();
+    const byBnet = new Map();
+    if (Array.isArray(rawRanks)) {
+      for (const item of rawRanks) {
+        if (!item || typeof item !== 'object') continue;
+        if (item.customerToken) byToken.set(String(item.customerToken), item);
+        if (item.bnetId) byBnet.set(String(item.bnetId), item);
+      }
+    } else if (rawRanks && typeof rawRanks === 'object') {
+      for (const [k, v] of Object.entries(rawRanks)) {
+        if (v && typeof v === 'object') {
+          byToken.set(k, v);
+          byBnet.set(k, v);
+        }
+      }
+    }
+
+    let updatedCount = 0;
+    for (const pl of [...(latestDetail.allies || []), ...(latestDetail.enemies || [])]) {
+      const hit = (pl.customerToken && byToken.get(String(pl.customerToken)))
+        || (pl.bnetId && byBnet.get(String(pl.bnetId)));
+      if (!hit) continue;
+      if (hit.rankText || hit.isRanked) {
+        pl.rankText = hit.rankText || pl.rankText;
+        pl.rankSeason = hit.rankSeason ?? pl.rankSeason ?? '';
+        pl.isRanked = Boolean(hit.isRanked ?? (hit.rankText && !/未定级|unranked/i.test(String(hit.rankText))));
+        if (pl.isRanked) updatedCount++;
+      }
+    }
+
+    const fromCache = Number(res?.fromCacheCount ?? 0);
+    const fetched = Number(res?.fetchedCount ?? 0);
+    const parts = [];
+    if (updatedCount > 0) parts.push(`已补齐 ${updatedCount} 位玩家段位`);
+    else parts.push('未查到新的历史段位记录');
+    if (fetched > 0 || fromCache > 0) parts.push(`新查 ${fetched} / 缓存 ${fromCache}`);
+    if (res?.notice) parts.push(String(res.notice));
+    showToast(parts.join(' · '));
+  } catch (err) {
+    if (epoch !== statsState.queryEpoch) return;
+    handleStatsRateLimitError(err);
+    showToast(`补查段位失败：${err.message}`);
+  } finally {
+    if (epoch === statsState.queryEpoch) {
+      statsState.loadingRankBackfillIds.delete(id);
+      renderStatsMatchList();
+    }
+  }
 }
 
 function renderMatchDetailPanel(m) {
@@ -2941,6 +2994,11 @@ function renderMatchDetailPanel(m) {
         }).join('')}</div>` : ''}
       </div>`
     : '';
+  const unrankedCount = getUnrankedPlayersWithToken(d).length;
+  const isBackfilling = statsState.loadingRankBackfillIds.has(id);
+  const backfillBtnHtml = unrankedCount > 0
+    ? `<button type="button" class="btn btn-sm stats-backfill-btn" data-backfill-match-id="${escapeHtml(id)}" ${isBackfilling ? 'disabled' : ''}>${isBackfilling ? '补查段位中...' : '补查本局历史段位'}</button>`
+    : '';
   return `
     <div class="stats-match-detail">
       <div class="stats-detail-head">
@@ -2948,7 +3006,10 @@ function renderMatchDetailPanel(m) {
           ${d.rankRangeText ? `<span class="stats-rank-range-pill">对局段位：${escapeHtml(d.rankRangeText)}</span>` : ''}
           <span>地图：<strong>${escapeHtml(d.mapName || m.mapName || '-')}</strong> · 模式：${escapeHtml(modeDisplay)} · 结果：${escapeHtml(d.resultText || m.resultText || '-')}${hasScore ? ` (${escapeHtml(String(d.teamScore))} : ${escapeHtml(String(d.opponentScore))})` : ''} · 开始：${escapeHtml(formatMatchTime(d.beginTs ?? m.beginTs))}${durText}</span>
         </div>
-        ${d.fromCache ? '<span class="web-tool-badge">本地缓存</span>' : ''}
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          ${backfillBtnHtml}
+          ${d.fromCache ? '<span class="web-tool-badge">本地缓存</span>' : ''}
+        </div>
       </div>
       ${banSwapHtml}
       <div class="stats-teams-stack">
@@ -2973,7 +3034,7 @@ function renderStatsMatchList() {
       listEl.innerHTML = `
         <div class="stats-empty-inline">
           <div class="stats-empty-inline-title">尚未查询玩家战绩</div>
-          <div class="stats-empty-inline-desc">请在上方输入 BattleTag、点击「查询当前登录账号」或点击好友卡片查看最近对局；也可直接切换「战报与拍档」「英雄榜与省榜」。</div>
+          <div class="stats-empty-inline-desc">请在上方输入 BattleTag、点击「查询当前登录账号」或点击好友卡片查看最近对局；也可直接切换「近7天战报」。</div>
         </div>`;
       return;
     }
@@ -2983,7 +3044,7 @@ function renderStatsMatchList() {
     listEl.innerHTML = `
       <div class="stats-empty-inline">
         <div class="stats-empty-inline-title">当前模式或当前赛季暂未拉取到对局记录。</div>
-        <div class="stats-empty-inline-desc">可尝试切换其他赛季，或点击「国服好友战绩」中的好友卡片直接查询。</div>
+        <div class="stats-empty-inline-desc">可尝试切换其他赛季，或点击「国服好友（点击直查）」中的好友卡片直接查询。</div>
         <button type="button" class="btn btn-sm btn-accent" id="btnStatsSwitchEmptyMode" data-next-mode="${escapeHtml(nextMode)}">${escapeHtml(nextLabel)}</button>
       </div>`;
     const switchEmptyBtn = $('btnStatsSwitchEmptyMode');
@@ -2995,7 +3056,7 @@ function renderStatsMatchList() {
         const prevTag = statsState.battleTag || '';
         setStatsGameMode(targetMode);
         resetStatsQueryData(true);
-        if (statsState.auth?.authorized) {
+        if (!isPlayerPopupMode && statsState.auth?.authorized) {
           statsState.friendsLoaded = false;
           if (!statsState.friendsCollapsed) {
             loadStatsFriends(false);
@@ -3053,8 +3114,9 @@ function renderStatsMatchList() {
     const scoreHtml = hasScore
       ? `<div class="stats-score-pill">${escapeHtml(String(m.teamScore))} : ${escapeHtml(String(m.opponentScore))}</div>`
       : `<div class="stats-score-pill">-</div>`;
+    const rankSeasonTag = m.rankSeason ? `<span class="stats-rank-season-tag">${escapeHtml(formatSeasonTag(m.rankSeason))}</span>` : '';
     const rankBadgeHtml = m.rankText && String(m.rankText).trim()
-      ? renderRankBadge(String(m.rankText).trim(), true)
+      ? `${renderRankBadge(String(m.rankText).trim(), true)}${rankSeasonTag}`
       : '';
     const mvpBadges = [
       m.killMax ? '<span class="stats-mvp-badge">最高消灭</span>' : '',
@@ -3066,6 +3128,13 @@ function renderStatsMatchList() {
     const modeText = [m.gameModeZh || m.gameMode || statsState.gameMode, m.instanceTypeZh].filter(Boolean).join(' · ');
     const rel = formatRelativeTime(m.beginTs);
     const timeStr = formatMatchTime(m.beginTs);
+    const durStr = Number(m.durationSec) > 0 ? formatDurationSec(m.durationSec) : '';
+    const kdaSub = Number(m.finalHits) > 0
+      ? `K/D/A · 终结 ${escapeHtml(String(m.finalHits))}`
+      : 'K / D / A';
+    const subTimeParts = [rel ? timeStr : '', durStr].filter(Boolean).join(' · ');
+    const dmgTaken = Number(m.damageTaken) || 0;
+    const healTaken = Number(m.healingTaken) || 0;
     return `
       <div class="stats-match-item ${expanded ? 'expanded' : ''}" data-match-id="${escapeHtml(id)}">
         <div class="stats-match-row">
@@ -3085,17 +3154,18 @@ function renderStatsMatchList() {
           ${scoreHtml}
           <div>
             <div class="stats-match-kda">${escapeHtml(String(m.kills ?? 0))} / ${escapeHtml(String(m.deaths ?? 0))} / ${escapeHtml(String(m.assists ?? 0))}</div>
-            <div class="stats-match-sub">K/D/A · 终结 ${escapeHtml(String(m.finalHits ?? 0))}</div>
+            <div class="stats-match-sub">${kdaSub}</div>
           </div>
           <div class="stats-match-metrics">
             <span>伤害 <strong>${escapeHtml(formatNumber(m.heroDamage))}</strong></span>
             <span>治疗 <strong>${escapeHtml(formatNumber(m.healing))}</strong></span>
             <span>抵挡 <strong>${escapeHtml(formatNumber(m.resistDamage ?? 0))}</strong></span>
-            <span>承伤 <strong>${escapeHtml(formatNumber(m.damageTaken ?? 0))}</strong></span>
+            ${dmgTaken > 0 ? `<span>承伤 <strong>${escapeHtml(formatNumber(dmgTaken))}</strong></span>` : ''}
+            ${healTaken > 0 ? `<span>受疗 <strong>${escapeHtml(formatNumber(healTaken))}</strong></span>` : ''}
           </div>
           <div>
             <div class="stats-match-kda">${escapeHtml(rel || timeStr)}</div>
-            <div class="stats-match-sub">${rel ? `${escapeHtml(timeStr)} · ` : ''}${escapeHtml(formatDurationSec(m.durationSec))}</div>
+            ${subTimeParts ? `<div class="stats-match-sub">${escapeHtml(subTimeParts)}</div>` : ''}
           </div>
           <div class="stats-match-chevron">${expanded ? '▲' : '▼'}</div>
         </div>
@@ -3110,10 +3180,18 @@ function renderStatsMatchList() {
     };
   });
 
+  listEl.querySelectorAll('.stats-backfill-btn').forEach(btn => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const mid = btn.dataset.backfillMatchId;
+      if (mid) backfillMatchRanks(mid);
+    };
+  });
+
   listEl.querySelectorAll('.stats-player-link').forEach(btn => {
     btn.onclick = (e) => {
       e.stopPropagation();
-      queryPlayerByCustomerToken(btn.dataset.customerToken || '', btn.dataset.battleTag || '');
+      openPlayerPopupOrNavigate(btn.dataset.customerToken || '', btn.dataset.battleTag || '');
     };
   });
 }
@@ -3308,24 +3386,20 @@ function resetStatsAccount(battleTag = '') {
   statsState.playerReqSeq++;
   statsState.friendsReqSeq++;
   statsState.reportReqSeq++;
-  statsState.billboardReqSeq++;
-  statsState.provinceReqSeq++;
   statsState.auth = { authorized: false };
   statsState.loadingPlayer = false;
   statsState.loadingFriends = false;
   statsState.loadingReport = false;
-  statsState.loadingBillboard = false;
-  statsState.loadingProvince = false;
   statsState.friendsSearch = '';
   resetStatsQueryData(true);
 
   for (const id of ['btnStatsQuery', 'btnStatsQuerySelf', 'btnStatsLoadMore', 'btnStatsRefreshNow',
-    'btnStatsLoadFriends', 'btnStatsLoadReport', 'btnStatsLoadBillboard', 'btnStatsLoadProvince']) {
+    'btnStatsLoadFriends', 'btnStatsLoadReport']) {
     $(id).disabled = false;
   }
-  for (const id of ['statsFriendsStatus', 'statsReportStatus', 'statsHeroBillboardStatus',
-    'statsProvinceRankStatus', 'statsFooterStatus', 'statsReportBody', 'statsHeroBillboardList',
-    'statsProvinceRankList', 'statsMatchList', 'statsHeroTableWrap']) {
+  for (const id of ['statsFriendsStatus', 'statsReportStatus',
+    'statsFooterStatus', 'statsReportBody',
+    'statsMatchList', 'statsHeroTableWrap']) {
     $(id).replaceChildren();
   }
   $('statsFriendsSearch').value = '';
@@ -3398,16 +3472,11 @@ async function clearDashenCache() {
     statsState.expandedMatchIds.clear();
     statsState.matchDetailCache.clear();
     statsState.loadingDetailIds.clear();
+    statsState.loadingRankBackfillIds.clear();
     statsState.detailErrors.clear();
     statsState.reportData = null;
     statsState.reportLoaded = false;
-    statsState.billboardData = null;
-    statsState.billboardLoaded = false;
-    statsState.billboardToken = '';
-    statsState.provinceData = null;
-    statsState.provinceLoaded = false;
     statsState.friends = [];
-    statsState.friendsAwards = [];
     statsState.friendsLoaded = false;
     if ($('statsFriendsStatus')) $('statsFriendsStatus').textContent = '';
 
@@ -3417,7 +3486,7 @@ async function clearDashenCache() {
     if ($('statsFooterStatus')) $('statsFooterStatus').textContent = msg;
     showToast(msg);
 
-    if (statsState.auth?.authorized) {
+    if (statsState.auth?.authorized && !isPlayerPopupMode) {
       if (!statsState.friendsCollapsed) {
         loadStatsFriends(true);
       } else {
@@ -3425,14 +3494,11 @@ async function clearDashenCache() {
       }
       if (statsState.activeSubtab === 'report') {
         loadDashenShareReport(true);
-      } else if (statsState.activeSubtab === 'billboard') {
-        loadDashenHeroBillboard(true);
-        loadDashenProvinceRank(true);
       } else {
         renderStatsMatchList();
       }
     } else {
-      renderStatsFriends();
+      if (!isPlayerPopupMode) renderStatsFriends();
       renderStatsMatchList();
     }
   } catch (err) {
@@ -3582,11 +3648,10 @@ function renderStatsShareReport() {
   const totalGames = Number(r.totalGames ?? 0) || 0;
   const wins = Number(r.wins ?? 0) || 0;
   const losses = Number(r.losses ?? Math.max(0, totalGames - wins)) || 0;
+  const draws = Math.max(0, Number(r.draws ?? Math.max(0, totalGames - wins - losses)) || 0);
   const wrText = formatWinRate(r.winRate, wins, losses, true);
-  const fmtAvg = (val) => {
-    const n = Number(val);
-    return Number.isFinite(n) ? n.toFixed(1) : '0.0';
-  };
+  const gameTimeSec = Number(r.gameTimeSec ?? 0) || 0;
+  const gameTimeLabel = gameTimeSec > 0 ? formatPlayTimeHoursMin(gameTimeSec) : '-';
   const noticeText = String(r.notice || '').trim();
   const dateRangeText = String(r.dateRange || '').trim();
 
@@ -3598,6 +3663,8 @@ function renderStatsShareReport() {
           const hGames = Number(h.games ?? 0) || 0;
           const hWins = Number(h.wins ?? 0) || 0;
           const hWr = formatWinRate(h.winRate, hWins, Math.max(0, hGames - hWins));
+          const hPlaySec = Number(h.playTimeSec ?? 0) || 0;
+          const hPlayText = hPlaySec > 0 ? formatPlayTimeHoursMin(hPlaySec) : '-';
           return `
             <div class="stats-top3-card">
               <div class="stats-top3-head">
@@ -3605,21 +3672,26 @@ function renderStatsShareReport() {
                 ${icon ? `<img class="stats-top3-icon" src="${escapeHtml(icon)}" alt="${escapeHtml(h.heroName || '')}" onerror="this.style.display='none'" />` : ''}
                 <div style="min-width:0;flex:1;">
                   <div style="font-weight:700;font-size:13px;">${escapeHtml(h.heroName || '-')} ${h.roleName ? `<span class="tag-pill">${escapeHtml(h.roleName)}</span>` : ''}</div>
-                  <div class="hint-text">${escapeHtml(String(hGames))} 场 · ${escapeHtml(String(hWins))} 胜 · 胜率 ${escapeHtml(hWr)}</div>
                 </div>
               </div>
               <div class="stats-top3-metrics">
-                <span>场均消灭 <strong>${escapeHtml(fmtAvg(h.aveKills))}</strong></span>
-                <span>场均死亡 <strong>${escapeHtml(fmtAvg(h.aveDeaths))}</strong></span>
-                <span>场均伤害 <strong>${escapeHtml(formatNumber(h.aveDamage ?? 0))}</strong></span>
-                <span>场均治疗 <strong>${escapeHtml(formatNumber(h.aveHealing ?? 0))}</strong></span>
+                <span>场次 <strong>${escapeHtml(String(hGames))}</strong></span>
+                <span>胜率 <strong>${escapeHtml(hWr)}</strong></span>
+                <span>使用时长 <strong>${escapeHtml(hPlayText)}</strong></span>
               </div>
             </div>`;
         }).join('')}
       </div>`
     : '<div class="hint-text">暂无高频英雄 Top3 数据</div>';
 
-  const teamSizes = Array.isArray(r.teamSizes) ? r.teamSizes : [];
+  const rawTeamSizes = Array.isArray(r.teamSizes) ? r.teamSizes : [];
+  const nonZeroTeamSizes = rawTeamSizes.filter(ts => {
+    const w = Number(ts.wins ?? ts.winCount ?? 0) || 0;
+    const l = Number(ts.losses ?? ts.lossCount ?? 0) || 0;
+    const g = ts.games != null ? Number(ts.games) : (ts.matchCount != null ? Number(ts.matchCount) : (w + l));
+    return g > 0;
+  });
+  const teamSizes = nonZeroTeamSizes.length ? nonZeroTeamSizes : rawTeamSizes;
   const teamSizesHtml = teamSizes.length
     ? `<div class="stats-teamsize-list">
         ${teamSizes.map(ts => {
@@ -3644,15 +3716,18 @@ function renderStatsShareReport() {
     : '<div class="hint-text">暂无组排人数胜率数据</div>';
 
   const ratingDist = Array.isArray(r.ratingDist) ? r.ratingDist : [];
-  const ratingChipsHtml = ratingDist.length
-    ? `<div class="stats-meta-chips">
-        ${ratingDist.map(rd => {
-          const name = String(rd.label || rd.name || rd.rankName || rd.tier || rd.rating || '-');
-          const val = rd.valueText ?? rd.count ?? rd.games ?? rd.value ?? rd.percent ?? '';
-          return `<span class="stats-meta-chip">${escapeHtml(name)}${val !== '' ? ` <strong>${escapeHtml(String(val))}</strong>` : ''}</span>`;
-        }).join('')}
+  const ratingCardHtml = ratingDist.length
+    ? `<div class="stats-report-section-card">
+        <div class="stats-insights-title"><span>对局评价 / 分段分布</span></div>
+        <div class="stats-meta-chips">
+          ${ratingDist.map(rd => {
+            const name = String(rd.label || rd.name || rd.rankName || rd.tier || rd.rating || '-');
+            const val = rd.valueText ?? rd.count ?? rd.games ?? rd.value ?? rd.percent ?? '';
+            return `<span class="stats-meta-chip">${escapeHtml(name)}${val !== '' ? ` <strong>${escapeHtml(String(val))}</strong>` : ''}</span>`;
+          }).join('')}
+        </div>
       </div>`
-    : '<div class="hint-text">暂无评价 / 段位分布数据</div>';
+    : '';
 
   body.innerHTML = `
     <div class="stats-report-head-bar">
@@ -3666,13 +3741,9 @@ function renderStatsShareReport() {
       <div class="stats-report-stat-card"><span class="stats-report-stat-label">总场次</span><span class="stats-report-stat-val">${escapeHtml(formatNumber(totalGames))}</span></div>
       <div class="stats-report-stat-card"><span class="stats-report-stat-label">胜场</span><span class="stats-report-stat-val win">${escapeHtml(formatNumber(wins))}</span></div>
       <div class="stats-report-stat-card"><span class="stats-report-stat-label">负场</span><span class="stats-report-stat-val loss">${escapeHtml(formatNumber(losses))}</span></div>
+      ${draws > 0 ? `<div class="stats-report-stat-card"><span class="stats-report-stat-label">平局</span><span class="stats-report-stat-val">${escapeHtml(formatNumber(draws))}</span></div>` : ''}
       <div class="stats-report-stat-card"><span class="stats-report-stat-label">综合胜率</span><span class="stats-report-stat-val accent">${escapeHtml(wrText)}</span></div>
-      <div class="stats-report-stat-card"><span class="stats-report-stat-label">场均消灭</span><span class="stats-report-stat-val cyan">${escapeHtml(fmtAvg(r.aveKills))}</span></div>
-      <div class="stats-report-stat-card"><span class="stats-report-stat-label">场均死亡</span><span class="stats-report-stat-val">${escapeHtml(fmtAvg(r.aveDeaths))}</span></div>
-      <div class="stats-report-stat-card"><span class="stats-report-stat-label">场均助攻</span><span class="stats-report-stat-val">${escapeHtml(fmtAvg(r.aveAssists))}</span></div>
-      <div class="stats-report-stat-card"><span class="stats-report-stat-label">场均伤害</span><span class="stats-report-stat-val">${escapeHtml(formatNumber(r.aveDamage ?? 0))}</span></div>
-      <div class="stats-report-stat-card"><span class="stats-report-stat-label">场均治疗</span><span class="stats-report-stat-val">${escapeHtml(formatNumber(r.aveHealing ?? 0))}</span></div>
-      <div class="stats-report-stat-card"><span class="stats-report-stat-label">场均抵挡</span><span class="stats-report-stat-val">${escapeHtml(formatNumber(r.aveResistDamage ?? 0))}</span></div>
+      <div class="stats-report-stat-card"><span class="stats-report-stat-label">游戏时长</span><span class="stats-report-stat-val cyan">${escapeHtml(gameTimeLabel)}</span></div>
     </div>
     <div class="stats-report-section-card">
       <div class="stats-insights-title">
@@ -3687,30 +3758,27 @@ function renderStatsShareReport() {
     </div>
     <div class="stats-partners-grid">
       <div class="stats-report-section-card">
-        <div class="stats-insights-title"><span>黄金拍档（高胜率队友）</span><span class="hint-text">点击跳转查询</span></div>
+        <div class="stats-insights-title"><span>黄金拍档（高胜率队友）</span><span class="hint-text">点击查看详情</span></div>
         ${renderPartnerCardList(r.bestPartners, 'best', '暂无黄金拍档数据')}
       </div>
       <div class="stats-report-section-card">
-        <div class="stats-insights-title"><span>毒奶拍档（待磨合队友）</span><span class="hint-text">点击跳转查询</span></div>
+        <div class="stats-insights-title"><span>毒奶拍档（待磨合队友）</span><span class="hint-text">点击查看详情</span></div>
         ${renderPartnerCardList(r.worstPartners, 'worst', '暂无毒奶拍档数据')}
       </div>
     </div>
-    <div class="stats-report-dist-grid">
+    <div class="stats-report-dist-grid ${ratingCardHtml ? '' : 'single-col'}">
       <div class="stats-report-section-card">
         <div class="stats-insights-title"><span>组排人数胜率</span></div>
         ${teamSizesHtml}
       </div>
-      <div class="stats-report-section-card">
-        <div class="stats-insights-title"><span>对局评价 / 分段分布</span></div>
-        ${ratingChipsHtml}
-      </div>
+      ${ratingCardHtml}
     </div>`;
 
   body.querySelectorAll('.stats-partner-card').forEach(card => {
     card.onclick = () => {
       const tok = card.dataset.customerToken || '';
       const tag = card.dataset.battleTag || '';
-      queryDashenPlayer(tok, tag === '-' ? '' : tag);
+      openPlayerPopupOrNavigate(tok, tag === '-' ? '' : tag);
     };
   });
 }
@@ -3754,291 +3822,6 @@ async function loadDashenShareReport(force = false) {
   } finally {
     if (reqId === statsState.reportReqSeq) {
       statsState.loadingReport = false;
-      if (btn) btn.disabled = false;
-    }
-  }
-}
-
-function renderStatsHeroBillboard() {
-  const listEl = $('statsHeroBillboardList');
-  const statusEl = $('statsHeroBillboardStatus');
-  if (!listEl) return;
-
-  if (!statsState.auth?.authorized) {
-    if (statusEl) statusEl.textContent = '';
-    listEl.innerHTML = '<div class="hint-text">请先完成网易大神扫码登录或手动填入凭证。</div>';
-    return;
-  }
-  if (statsState.loadingBillboard && !statsState.billboardData) {
-    listEl.innerHTML = '<div class="hint-text">正在加载英雄榜...</div>';
-    return;
-  }
-  const d = statsState.billboardData;
-  if (!d) {
-    listEl.innerHTML = '<div class="hint-text">点击“刷新英雄榜”加载英雄排行数据。</div>';
-    return;
-  }
-
-  const notice = String(d.notice || '').trim();
-  const items = Array.isArray(d.items) ? d.items : [];
-  const noticeHtml = notice ? `<div class="result-box info" style="margin-bottom:10px;">${escapeHtml(notice)}</div>` : '';
-  if (!items.length) {
-    listEl.innerHTML = `${noticeHtml}<div class="hint-text">暂无上榜英雄数据</div>`;
-    return;
-  }
-
-  listEl.innerHTML = `
-    ${noticeHtml}
-    <table class="stats-board-table">
-      <thead>
-        <tr>
-          <th>排名</th>
-          <th>英雄</th>
-          <th>职责</th>
-          <th>战力分</th>
-          <th>称号 / 战区</th>
-          <th>胜率 / 场次</th>
-          <th>更新时间</th>
-        </tr>
-      </thead>
-      <tbody>
-        ${items.map(it => {
-          const icon = safeImageUrl(it.heroIcon || it.iconUrl);
-          const rankNum = Number(it.rankNum) || 0;
-          const isTop3 = rankNum > 0 && rankNum <= 3;
-          const rankLabel = rankNum > 0 ? `#${rankNum}` : (it.rankNum ?? '-');
-          const games = Number(it.games ?? 0) || 0;
-          const hWins = it.wins != null ? Number(it.wins) : undefined;
-          const hLosses = it.losses != null ? Number(it.losses) : (hWins !== undefined && games > 0 ? Math.max(0, games - hWins) : undefined);
-          const wr = formatWinRate(it.winRate, hWins, hLosses, true);
-          const badgeParts = [it.rankTitle, it.areaName].filter(Boolean).join(' · ');
-          return `
-            <tr>
-              <td><span class="stats-rank-num ${isTop3 ? 'top3' : ''}">${escapeHtml(String(rankLabel))}</span></td>
-              <td>
-                <div class="hero-cell">
-                  ${icon ? `<img class="hero-cell-icon" src="${escapeHtml(icon)}" alt="${escapeHtml(it.heroName || '')}" onerror="this.style.display='none'" />` : ''}
-                  <strong>${escapeHtml(it.heroName || '-')}</strong>
-                </div>
-              </td>
-              <td>${it.roleName ? `<span class="tag-pill">${escapeHtml(it.roleName)}</span>` : '-'}</td>
-              <td><strong style="color:var(--accent);">${escapeHtml(formatNumber(it.score ?? 0))}</strong></td>
-              <td>${badgeParts ? escapeHtml(badgeParts) : '-'}</td>
-              <td>${escapeHtml(wr)} <span class="hint-text">(${escapeHtml(String(games))}场)</span></td>
-              <td class="hint-text">${escapeHtml(it.updatedAtText || '-')}</td>
-            </tr>`;
-        }).join('')}
-      </tbody>
-    </table>`;
-}
-
-async function loadDashenHeroBillboard(force = false) {
-  if (!statsState.auth?.authorized) {
-    renderStatsHeroBillboard();
-    return;
-  }
-  const token = statsState.customerToken || '';
-  if (!force && statsState.billboardLoaded && statsState.billboardToken === token && statsState.billboardData) {
-    renderStatsHeroBillboard();
-    return;
-  }
-
-  const reqId = ++statsState.billboardReqSeq;
-  statsState.loadingBillboard = true;
-  const btn = $('btnStatsLoadBillboard');
-  const statusEl = $('statsHeroBillboardStatus');
-  if (btn) btn.disabled = true;
-  if (statusEl) statusEl.textContent = '正在加载...';
-  renderStatsHeroBillboard();
-
-  try {
-    const qs = new URLSearchParams({ customerToken: token });
-    const data = await dashenApi(`/api/dashen/hero-billboard?${qs.toString()}`);
-    if (reqId !== statsState.billboardReqSeq || !statsState.auth?.authorized) return;
-    statsState.billboardData = data;
-    statsState.billboardLoaded = true;
-    statsState.billboardToken = token;
-    if (statusEl) {
-      statusEl.textContent = `${token ? '当前查询玩家' : '默认账号'}${data?.fromCache ? ' · 缓存' : ''}`;
-    }
-    renderStatsHeroBillboard();
-  } catch (err) {
-    if (reqId !== statsState.billboardReqSeq) return;
-    handleStatsRateLimitError(err);
-    if (statusEl) statusEl.textContent = `加载失败：${err.message}`;
-    const listEl = $('statsHeroBillboardList');
-    if (listEl) listEl.innerHTML = `<div class="result-box err">英雄榜加载失败：${escapeHtml(err.message)}</div>`;
-  } finally {
-    if (reqId === statsState.billboardReqSeq) {
-      statsState.loadingBillboard = false;
-      if (btn) btn.disabled = false;
-    }
-  }
-}
-
-function renderStatsProvinceRank() {
-  const bannerEl = $('statsProvinceSelfBanner');
-  const listEl = $('statsProvinceRankList');
-  const statusEl = $('statsProvinceRankStatus');
-  if (!listEl) return;
-
-  if (!statsState.auth?.authorized) {
-    if (statusEl) statusEl.textContent = '';
-    if (bannerEl) {
-      bannerEl.classList.add('hidden');
-      bannerEl.innerHTML = '';
-    }
-    listEl.innerHTML = '<div class="hint-text">请先完成网易大神扫码登录或手动填入凭证。</div>';
-    return;
-  }
-
-  if (statsState.loadingProvince && !statsState.provinceData) {
-    if (bannerEl) bannerEl.classList.add('hidden');
-    listEl.innerHTML = '<div class="hint-text">正在加载省榜排行榜...</div>';
-    return;
-  }
-
-  const d = statsState.provinceData;
-  if (!d) {
-    if (bannerEl) bannerEl.classList.add('hidden');
-    listEl.innerHTML = '<div class="hint-text">点击“查询省榜”加载省市或全国战区榜单。</div>';
-    return;
-  }
-
-  const notice = String(d.notice || '').trim();
-  const self = d.selfEntry && typeof d.selfEntry === 'object' ? d.selfEntry : null;
-  if (bannerEl) {
-    if (self || notice) {
-      bannerEl.classList.remove('hidden');
-      const selfTag = self ? String(self.battleTag || self.name || '我的排名') : '';
-      const selfRank = self && (self.rankNum ?? self.rank) ? `#${self.rankNum ?? self.rank}` : '未上榜';
-      const selfScore = self && (self.score ?? self.rating) != null ? ` · ${formatNumber(self.score ?? self.rating)}` : '';
-      const selfTitle = self && (self.rankText || self.rankTitle || self.tierName) ? ` · ${self.rankText || self.rankTitle || self.tierName}` : '';
-      const selfTok = String(self?.customerToken || '').trim();
-      const canClickSelf = Boolean(self && (selfTok || (self.battleTag && self.battleTag !== '-')));
-      bannerEl.innerHTML = `
-        <div>
-          ${self ? `<strong>我的省榜：</strong>${canClickSelf
-            ? `<button type="button" class="stats-player-link" id="btnProvinceSelfLink" data-customer-token="${escapeHtml(selfTok)}" data-battle-tag="${escapeHtml(self.battleTag || '')}">${escapeHtml(selfTag)}</button>`
-            : escapeHtml(selfTag)} <span class="tag-pill season">${escapeHtml(selfRank)}</span>${escapeHtml(selfScore)}${escapeHtml(selfTitle)}` : ''}
-          ${notice ? `<div class="hint-text" style="margin-top:${self ? '4px' : '0'};">${escapeHtml(notice)}</div>` : ''}
-        </div>
-        ${d.fromCache ? '<span class="web-tool-badge">本地缓存</span>' : ''}`;
-      const selfLink = $('btnProvinceSelfLink');
-      if (selfLink) {
-        selfLink.onclick = () => queryDashenPlayer(selfLink.dataset.customerToken || '', selfLink.dataset.battleTag || '');
-      }
-    } else {
-      bannerEl.classList.add('hidden');
-      bannerEl.innerHTML = '';
-    }
-  }
-
-  const items = Array.isArray(d.items) ? d.items : (Array.isArray(d.entries) ? d.entries : (Array.isArray(d.ranks) ? d.ranks : []));
-  if (!items.length) {
-    listEl.innerHTML = '<div class="hint-text">当前地区或职责暂无上榜玩家数据</div>';
-    return;
-  }
-
-  listEl.innerHTML = `
-    <table class="stats-board-table">
-      <thead>
-        <tr>
-          <th>排名</th>
-          <th>玩家</th>
-          <th>段位 / 分数</th>
-          <th>地区 / 英雄</th>
-          <th>胜率 / 场次</th>
-        </tr>
-      </thead>
-      <tbody>
-        ${items.map((row, idx) => {
-          const rankVal = Number(row.rankNum ?? row.rank ?? row.rankNo ?? (idx + 1)) || (idx + 1);
-          const isTop3 = rankVal > 0 && rankVal <= 3;
-          const tag = String(row.battleTag || row.name || row.nickName || '-').trim();
-          const tok = String(row.customerToken || '').trim();
-          const icon = safeImageUrl(row.iconUrl || row.avatarUrl);
-          const clickable = Boolean(tok || (tag && tag !== '-'));
-          const rankText = String(row.rankText || row.rankTitle || row.tierName || '').trim();
-          const score = row.score ?? row.rating ?? row.sr;
-          const areaHero = [row.areaName || row.province, row.heroName || row.roleName].filter(Boolean).join(' · ');
-          const games = row.games ?? row.matchCount;
-          const rWins = row.wins != null ? Number(row.wins) : undefined;
-          const rLosses = row.losses != null ? Number(row.losses) : (rWins !== undefined && games != null ? Math.max(0, Number(games) - rWins) : undefined);
-          const wr = row.winRate != null || rWins != null ? formatWinRate(row.winRate, rWins, rLosses, true) : '';
-          return `
-            <tr class="stats-leaderboard-row ${clickable ? 'clickable' : ''}" data-customer-token="${escapeHtml(tok)}" data-battle-tag="${escapeHtml(tag)}">
-              <td><span class="stats-rank-num ${isTop3 ? 'top3' : ''}">#${escapeHtml(String(rankVal))}</span></td>
-              <td>
-                <div class="hero-cell">
-                  ${icon ? `<img class="hero-cell-icon" src="${escapeHtml(icon)}" alt="${escapeHtml(tag)}" onerror="this.style.display='none'" />` : ''}
-                  ${clickable
-                    ? `<button type="button" class="stats-player-link" data-customer-token="${escapeHtml(tok)}" data-battle-tag="${escapeHtml(tag)}">${escapeHtml(tag)}</button>`
-                    : `<span>${escapeHtml(tag)}</span>`}
-                </div>
-              </td>
-              <td>
-                ${rankText ? renderRankBadge(rankText, true) : ''}
-                ${score != null && score !== '' ? ` <strong style="color:var(--accent);">${escapeHtml(formatNumber(score))}</strong>` : (!rankText ? '-' : '')}
-              </td>
-              <td class="hint-text">${areaHero ? escapeHtml(areaHero) : '-'}</td>
-              <td>${wr ? `${escapeHtml(wr)}${games != null ? ` <span class="hint-text">(${escapeHtml(String(games))}场)</span>` : ''}` : (games != null ? `${escapeHtml(String(games))}场` : '-')}</td>
-            </tr>`;
-        }).join('')}
-      </tbody>
-    </table>`;
-
-  listEl.querySelectorAll('.stats-leaderboard-row.clickable').forEach(tr => {
-    tr.onclick = (e) => {
-      const linkBtn = e.target.closest('.stats-player-link');
-      const tok = linkBtn ? (linkBtn.dataset.customerToken || '') : (tr.dataset.customerToken || '');
-      const tag = linkBtn ? (linkBtn.dataset.battleTag || '') : (tr.dataset.battleTag || '');
-      queryDashenPlayer(tok, tag === '-' ? '' : tag);
-    };
-  });
-}
-
-async function loadDashenProvinceRank(force = false) {
-  if (!statsState.auth?.authorized) {
-    renderStatsProvinceRank();
-    return;
-  }
-  if (!force && statsState.provinceLoaded && statsState.provinceData) {
-    renderStatsProvinceRank();
-    return;
-  }
-
-  const reqId = ++statsState.provinceReqSeq;
-  statsState.loadingProvince = true;
-  const btn = $('btnStatsLoadProvince');
-  const statusEl = $('statsProvinceRankStatus');
-  if (btn) btn.disabled = true;
-  if (statusEl) statusEl.textContent = '正在查询...';
-  renderStatsProvinceRank();
-
-  try {
-    const roleType = $('statsProvinceRoleSelect')?.value || statsState.provinceRoleType || 'preset';
-    const province = $('statsProvinceSelect')?.value ?? statsState.provinceName ?? '';
-    statsState.provinceRoleType = roleType;
-    statsState.provinceName = province;
-    const qs = new URLSearchParams({ roleType, province });
-    const data = await dashenApi(`/api/dashen/province-rank?${qs.toString()}`);
-    if (reqId !== statsState.provinceReqSeq || !statsState.auth?.authorized) return;
-    statsState.provinceData = data;
-    statsState.provinceLoaded = true;
-    if (statusEl) {
-      statusEl.textContent = `${province || '全国'} · ${roleType === 'open' ? '开放职责' : '预设职责'}${data?.fromCache ? ' · 缓存' : ''}`;
-    }
-    renderStatsProvinceRank();
-  } catch (err) {
-    if (reqId !== statsState.provinceReqSeq) return;
-    handleStatsRateLimitError(err);
-    if (statusEl) statusEl.textContent = `查询失败：${err.message}`;
-    const listEl = $('statsProvinceRankList');
-    if (listEl) listEl.innerHTML = `<div class="result-box err">省榜加载失败：${escapeHtml(err.message)}</div>`;
-  } finally {
-    if (reqId === statsState.provinceReqSeq) {
-      statsState.loadingProvince = false;
       if (btn) btn.disabled = false;
     }
   }
@@ -4286,17 +4069,13 @@ document.addEventListener('DOMContentLoaded', () => {
       loadDashenShareReport(true);
     };
   });
+  $('btnPopupBack').onclick = () => {
+    if (!popupHistory.length) return;
+    const prev = popupHistory.pop();
+    updatePopupBackButton();
+    applyPopupWindowTarget(prev, { pushHistory: false });
+  };
   $('btnStatsLoadReport').onclick = () => loadDashenShareReport(true);
-  $('btnStatsLoadBillboard').onclick = () => loadDashenHeroBillboard(true);
-  $('btnStatsLoadProvince').onclick = () => loadDashenProvinceRank(true);
-  $('statsProvinceSelect').onchange = () => {
-    statsState.provinceLoaded = false;
-    loadDashenProvinceRank(true);
-  };
-  $('statsProvinceRoleSelect').onchange = () => {
-    statsState.provinceLoaded = false;
-    loadDashenProvinceRank(true);
-  };
   document.querySelectorAll('#statsMatchResultToggle .stats-res-filter-btn').forEach(btn => {
     btn.onclick = () => {
       statsState.matchResultFilter = btn.dataset.resFilter || 'all';
@@ -4681,10 +4460,38 @@ document.addEventListener('DOMContentLoaded', () => {
   window.addEventListener('resize', hidePotgContextMenu);
 
   populateStatsSeasons();
-  let initialModule = 'potg';
-  try {
-    if (localStorage.getItem(STATS_MODULE_STORAGE_KEY) === 'stats') initialModule = 'stats';
-  } catch { /* ignore */ }
-  switchModule(initialModule);
-  loadAll();
+  if (isPlayerPopupMode) {
+    document.body.classList.add('player-popup-mode');
+    switchModule('stats');
+    updatePopupBackButton();
+    refreshStatsAuthStatus().finally(() => {
+      popupReady = true;
+      if (pendingPopupTarget) {
+        const tgt = pendingPopupTarget;
+        pendingPopupTarget = null;
+        applyPopupWindowTarget(tgt, { pushHistory: false });
+      } else {
+        const urlParams = new URLSearchParams(window.location.search);
+        const initToken = (urlParams.get('customerToken') || '').trim();
+        const initTag = (urlParams.get('battleTag') || '').trim();
+        const initMode = (urlParams.get('gameMode') || '').trim();
+        const initSeason = urlParams.get('season');
+        if (initToken || initTag) {
+          applyPopupWindowTarget({
+            customerToken: initToken,
+            battleTag: initTag,
+            gameMode: initMode || undefined,
+            season: initSeason !== null ? initSeason : undefined
+          }, { pushHistory: false });
+        }
+      }
+    });
+  } else {
+    let initialModule = 'potg';
+    try {
+      if (localStorage.getItem(STATS_MODULE_STORAGE_KEY) === 'stats') initialModule = 'stats';
+    } catch { /* ignore */ }
+    switchModule(initialModule);
+    loadAll();
+  }
 });

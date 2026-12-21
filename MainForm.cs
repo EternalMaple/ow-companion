@@ -19,6 +19,8 @@ public sealed class MainForm : Form
     private readonly LocalApiServer _server;
     private readonly CancellationTokenSource _updateCts = new();
     private bool _updateFlowRunning;
+    private CoreWebView2Environment? _webViewEnv;
+    private PlayerStatsWindow? _playerStatsWindow;
 
     public MainForm()
     {
@@ -41,7 +43,8 @@ public sealed class MainForm : Form
             _dashenStore,
             _dashenClient,
             OpenDashenAuthOnUiThread,
-            CheckForUpdateManuallyAsync);
+            CheckForUpdateManuallyAsync,
+            OpenPlayerWindowOnUiThread);
 
         Load += OnFormLoad;
         FormClosing += OnFormClosing;
@@ -62,6 +65,7 @@ public sealed class MainForm : Form
             Directory.CreateDirectory(userDataDir);
 
             var env = await CoreWebView2Environment.CreateAsync(null, userDataDir);
+            _webViewEnv = env;
             await _webView.EnsureCoreWebView2Async(env);
 
             _webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
@@ -83,6 +87,15 @@ public sealed class MainForm : Form
     private void OnFormClosing(object? sender, FormClosingEventArgs e)
     {
         _updateCts.Cancel();
+        try
+        {
+            if (_playerStatsWindow is { IsDisposed: false })
+                _playerStatsWindow.Close();
+        }
+        catch
+        {
+            // Ignore errors while tearing down child window
+        }
         _ffmpeg.CancelAll();
         FfmpegService.CleanupClipboardTempDir();
         _server.Dispose();
@@ -320,6 +333,18 @@ public sealed class MainForm : Form
                 result = dlg.CapturedCredential;
         });
         return result;
+    }
+
+    private void OpenPlayerWindowOnUiThread(DashenPlayerWindowRequest req)
+    {
+        if (IsDisposed || !IsHandleCreated) return;
+        BeginInvoke(() =>
+        {
+            if (IsDisposed) return;
+            if (_playerStatsWindow == null || _playerStatsWindow.IsDisposed)
+                _playerStatsWindow = new PlayerStatsWindow(_server.BaseUrl, _webViewEnv);
+            _playerStatsWindow.ShowOrUpdatePlayer(req);
+        });
     }
 
 }

@@ -178,6 +178,10 @@
 
         <!-- Search + Mode/Season Filter Bar -->
         <div class="stats-query-bar">
+          <div class="stats-q-field stats-popup-back-wrap hidden" id="statsPopupBackWrap">
+            <label>&nbsp;</label>
+            <button type="button" class="btn btn-sm" id="btnPopupBack">← 返回上一位</button>
+          </div>
           <div class="stats-q-field stats-q-tag">
             <label for="statsBattleTagInput">战网 BattleTag</label>
             <div class="input-group">
@@ -220,7 +224,7 @@
       <section id="statsFriendsSection" class="stats-friends-section hidden">
         <div class="stats-friends-header">
           <div class="stats-friends-title-wrap">
-            <span class="stats-friends-title">国服好友战绩（直连免搜索）</span>
+            <span class="stats-friends-title">国服好友（点击直查）</span>
             <span id="statsFriendsCount" class="subtab-count">0</span>
             <span id="statsFriendsStatus" class="hint-text"></span>
           </div>
@@ -228,7 +232,6 @@
             <select id="statsFriendsSort" class="select select-sm" aria-label="好友排序">
               <option value="match_cnt">对局数</option>
               <option value="win_ratio">胜率</option>
-              <option value="match_time">时长</option>
               <option value="max_winning_streak">最高连胜</option>
             </select>
             <input type="text" id="statsFriendsSearch" class="input input-sm" placeholder="筛选好友..." />
@@ -237,7 +240,6 @@
           </div>
         </div>
         <div id="statsFriendsBody" class="stats-friends-body">
-          <div id="statsFriendsAwards" class="stats-friends-awards hidden"></div>
           <div id="statsFriendsGrid" class="stats-friends-grid"></div>
         </div>
       </section>
@@ -248,10 +250,9 @@
       <!-- Empty Placeholder -->
       <div id="statsEmptyPlaceholder" class="empty-state stats-empty-state">
         <div class="empty-title">守望先锋小助手 · 国服实时战绩工作台</div>
-        <div class="empty-desc">支持输入任意国服 BattleTag 查询竞技比赛与快速游戏生涯、职责段位、赛季英雄数据及逐局 10 人明细面板（点击对局内任意玩家可无缝跳转查询）。</div>
+        <div class="empty-desc">支持输入任意国服 BattleTag 查询竞技比赛与快速游戏生涯、职责段位、赛季英雄数据及逐局 10 人明细面板（点击对局内任意玩家可在独立窗口中查看）。</div>
         <div id="statsEmptyQuickActions" class="empty-actions hidden">
-          <button type="button" class="btn btn-sm btn-accent" data-quick-subtab="report">查看战报与拍档</button>
-          <button type="button" class="btn btn-sm" data-quick-subtab="billboard">查看英雄榜与省榜</button>
+          <button type="button" class="btn btn-sm btn-accent" data-quick-subtab="report">查看近7天战报</button>
         </div>
       </div>
 
@@ -282,18 +283,13 @@
 
         <!-- Competitive Role Ranks Row (4 Equal Cards) -->
         <div id="statsRoleRanksWrap" class="stats-role-wrap">
+          <div id="statsRoleFallbackNote" class="stats-role-fallback-note hidden"></div>
           <div id="statsRoleModeNote" class="hint-text hidden">快速游戏不计入竞技段位，以下为当前/对应赛季竞技职责段位参考：</div>
           <div id="statsRoleRanksGrid" class="stats-role-grid"></div>
         </div>
-
-        <!-- Overview Insights Grid: Benchmark Radar + Meta Insights -->
-        <div id="statsOverviewInsightsGrid" class="stats-insights-grid hidden">
-          <div id="statsBenchmarkCard" class="stats-insights-card"></div>
-          <div id="statsMetaInsightsCard" class="stats-insights-card"></div>
-        </div>
       </section>
 
-      <!-- Sub-Tabs: 最近对局 / 赛季英雄数据 / 战报与拍档 / 英雄榜与省榜 -->
+      <!-- Sub-Tabs: 最近对局 / 赛季英雄数据 / 近7天战报 -->
       <section id="statsDetailsSection" class="stats-details-section hidden">
         <div class="stats-subtabs-bar">
           <div class="stats-subtabs" id="statsSubTabs" role="tablist">
@@ -304,10 +300,7 @@
               赛季英雄数据 <span class="subtab-count" id="statsSubtabHeroCount">0</span>
             </button>
             <button type="button" class="stats-subtab" data-subtab="report" role="tab">
-              战报与拍档
-            </button>
-            <button type="button" class="stats-subtab" data-subtab="billboard" role="tab">
-              英雄榜与省榜
+              近7天战报
             </button>
           </div>
           <span id="statsMatchCountHint" class="hint-text"></span>
@@ -370,59 +363,6 @@
             <span id="statsReportStatus" class="hint-text"></span>
           </div>
           <div id="statsReportBody" class="stats-report-body"></div>
-        </div>
-
-        <!-- Sub-Tab 4: Hero Billboard & Province Leaderboard -->
-        <div id="statsBillboardPane" class="stats-subtab-pane hidden">
-          <div class="stats-billboard-grid">
-            <section id="statsHeroBillboardCard" class="stats-board-card">
-              <div class="stats-board-head">
-                <div class="stats-board-title-wrap">
-                  <h3 class="stats-board-title">英雄榜</h3>
-                  <span id="statsHeroBillboardStatus" class="hint-text"></span>
-                </div>
-                <button type="button" class="btn btn-sm btn-accent" id="btnStatsLoadBillboard">刷新英雄榜</button>
-              </div>
-              <div id="statsHeroBillboardList" class="stats-board-body"></div>
-            </section>
-
-            <section id="statsProvinceRankCard" class="stats-board-card">
-              <div class="stats-board-head">
-                <div class="stats-board-title-wrap">
-                  <h3 class="stats-board-title">省榜 / 战区排行榜</h3>
-                  <span id="statsProvinceRankStatus" class="hint-text"></span>
-                </div>
-                <div class="stats-province-controls">
-                  <select id="statsProvinceSelect" class="select select-sm" aria-label="选择省市">
-                    <option value="">全国</option>
-                    <option value="北京">北京</option>
-                    <option value="上海">上海</option>
-                    <option value="广东">广东</option>
-                    <option value="浙江">浙江</option>
-                    <option value="江苏">江苏</option>
-                    <option value="四川">四川</option>
-                    <option value="湖北">湖北</option>
-                    <option value="湖南">湖南</option>
-                    <option value="河南">河南</option>
-                    <option value="山东">山东</option>
-                    <option value="福建">福建</option>
-                    <option value="陕西">陕西</option>
-                    <option value="重庆">重庆</option>
-                    <option value="天津">天津</option>
-                    <option value="辽宁">辽宁</option>
-                    <option value="安徽">安徽</option>
-                  </select>
-                  <select id="statsProvinceRoleSelect" class="select select-sm" aria-label="选择职责类型">
-                    <option value="preset">预设职责</option>
-                    <option value="open">开放职责</option>
-                  </select>
-                  <button type="button" class="btn btn-sm btn-accent" id="btnStatsLoadProvince">查询省榜</button>
-                </div>
-              </div>
-              <div id="statsProvinceSelfBanner" class="stats-province-self-banner hidden"></div>
-              <div id="statsProvinceRankList" class="stats-board-body"></div>
-            </section>
-          </div>
         </div>
       </section>
     </div>
