@@ -117,17 +117,25 @@ internal static class Program
 
     internal static void ReplaceExecutable(string source, string target)
     {
+        if (!File.Exists(source))
+            throw new FileNotFoundException("更新源文件不存在。", source);
+
         var backup = target + ".bak";
         var hadTarget = File.Exists(target);
         try
         {
-            if (hadTarget) File.Move(target, backup, overwrite: true);
-            File.Copy(source, target, overwrite: true);
+            if (hadTarget)
+                RetryFileOp(() => File.Move(target, backup, overwrite: true));
+            RetryFileOp(() => File.Copy(source, target, overwrite: true));
         }
         catch
         {
-            if (File.Exists(target)) File.Delete(target);
-            if (hadTarget && File.Exists(backup)) File.Move(backup, target, overwrite: true);
+            if (File.Exists(target))
+            {
+                try { File.Delete(target); } catch { }
+            }
+            if (hadTarget && File.Exists(backup))
+                RetryFileOp(() => File.Move(backup, target, overwrite: true));
             throw;
         }
         finally
@@ -138,6 +146,26 @@ internal static class Program
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    private static void RetryFileOp(Action action)
+    {
+        const int maxAttempts = 25;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                action();
+                return;
+            }
+            catch (Exception ex) when (
+                attempt < maxAttempts &&
+                ex is UnauthorizedAccessException or IOException &&
+                ex is not FileNotFoundException and not DirectoryNotFoundException)
+            {
+                Thread.Sleep(120);
+            }
         }
     }
 
@@ -355,10 +383,10 @@ internal static class Program
                 {
                     Ok = true,
                     HasUpdate = false,
-                    CurrentVersion = "1.3.0",
+                    CurrentVersion = "1.3.1",
                     Edition = "Lite",
-                    LatestVersion = "1.3.0",
-                    Message = "当前已是最新版本（v1.3.0 · Lite）"
+                    LatestVersion = "1.3.1",
+                    Message = "当前已是最新版本（v1.3.1 · Lite）"
                 }),
                 openPlayerWindow: req => capturedPlayerWindow = req);
             server.Start();
@@ -381,7 +409,7 @@ internal static class Program
                 var statusRoot = statusDoc.RootElement;
                 var appVersion = statusRoot.GetProperty("appVersion").GetString();
                 var appEdition = statusRoot.GetProperty("appEdition").GetString();
-                if (appVersion != "1.3.0" || appEdition is not ("Lite" or "Full"))
+                if (appVersion != "1.3.1" || appEdition is not ("Lite" or "Full"))
                     throw new InvalidOperationException($"Unexpected appVersion/appEdition in /api/status: {appVersion} / {appEdition}");
             }
 
@@ -395,8 +423,8 @@ internal static class Program
                 var uRoot = updateCheckDoc.RootElement;
                 if (!uRoot.GetProperty("ok").GetBoolean() ||
                     uRoot.GetProperty("hasUpdate").GetBoolean() ||
-                    uRoot.GetProperty("currentVersion").GetString() != "1.3.0" ||
-                    uRoot.GetProperty("message").GetString() != "当前已是最新版本（v1.3.0 · Lite）")
+                    uRoot.GetProperty("currentVersion").GetString() != "1.3.1" ||
+                    uRoot.GetProperty("message").GetString() != "当前已是最新版本（v1.3.1 · Lite）")
                     throw new InvalidOperationException($"POST /api/update/check response unexpected: {updateCheckJson}");
             }
 
@@ -1300,6 +1328,37 @@ internal static class Program
             var removedUpdatesCount = UpdateService.CleanupUpdatesDir(dummyUpdatesDir);
             if (removedUpdatesCount != 2 || Directory.EnumerateFiles(dummyUpdatesDir).Any())
                 throw new InvalidOperationException($"CleanupUpdatesDir failed: removed={removedUpdatesCount}");
+
+            // Real DownloadAsync -> SHA-256 verify -> File.Move regression test (catches open-stream lock bugs)
+            var dlPayload = Encoding.UTF8.GetBytes("FAKE_OWCOMPANION_EXE_PAYLOAD_V131");
+            var dlSha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(dlPayload)).ToLowerInvariant();
+            var dlDir = Path.Combine(tempRoot, "updates-download-test");
+            using (var dlHandler = new MockDashenHttpHandler((req, _) => (System.Net.HttpStatusCode.OK, Encoding.UTF8.GetString(dlPayload))))
+            using (var dlSvc = new UpdateService(dlDir, dlHandler))
+            {
+                var goodUpdate = new UpdateInfo(
+                    "v1.3.1", "1.3.1", "notes", "OWCompanion-Lite.exe",
+                    new Uri("https://example.invalid/OWCompanion-Lite.exe"),
+                    $"sha256:{dlSha256}", dlPayload.Length, "1.3.0", "Lite");
+                var dlPath = dlSvc.DownloadAsync(goodUpdate, null, CancellationToken.None).GetAwaiter().GetResult();
+                if (!File.Exists(dlPath) ||
+                    !File.ReadAllBytes(dlPath).SequenceEqual(dlPayload) ||
+                    Directory.EnumerateFiles(dlDir, "*.download").Any())
+                    throw new InvalidOperationException("UpdateService.DownloadAsync valid SHA-256 flow failed.");
+
+                var badUpdate = goodUpdate with { AssetDigest = "sha256:0000000000000000000000000000000000000000000000000000000000000000" };
+                var badThrew = false;
+                try
+                {
+                    dlSvc.DownloadAsync(badUpdate, null, CancellationToken.None).GetAwaiter().GetResult();
+                }
+                catch (InvalidDataException)
+                {
+                    badThrew = true;
+                }
+                if (!badThrew || Directory.EnumerateFiles(dlDir, "*.download").Any())
+                    throw new InvalidOperationException("UpdateService.DownloadAsync invalid SHA-256 rejection or cleanup failed.");
+            }
 
             Console.WriteLine("SMOKE_TEST_PASSED");
             return 0;

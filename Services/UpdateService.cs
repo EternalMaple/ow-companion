@@ -11,12 +11,23 @@ public sealed class UpdateService : IDisposable
 {
     public const string Repository = "EternalMaple/ow-companion";
 
-    private static readonly HttpClient Http = CreateHttpClient();
+    private static readonly HttpClient SharedHttp = CreateHttpClient();
+    private readonly HttpClient _http;
+    private readonly bool _ownsHttp;
     private readonly string _updateDirectory;
 
-    public UpdateService(string? updateDirectory = null)
+    public UpdateService(string? updateDirectory = null, HttpMessageHandler? customHandler = null)
     {
         _updateDirectory = updateDirectory ?? GetDefaultUpdatesDir();
+        if (customHandler != null)
+        {
+            _http = new HttpClient(customHandler) { Timeout = Timeout.InfiniteTimeSpan };
+            _ownsHttp = true;
+        }
+        else
+        {
+            _http = SharedHttp;
+        }
     }
 
     public static string GetDefaultUpdatesDir() =>
@@ -68,7 +79,7 @@ public sealed class UpdateService : IDisposable
         timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
         var token = timeoutCts.Token;
 
-        using var response = await Http.GetAsync(
+        using var response = await _http.GetAsync(
             $"https://api.github.com/repos/{Repository}/releases/latest",
             HttpCompletionOption.ResponseHeadersRead,
             token);
@@ -133,29 +144,36 @@ public sealed class UpdateService : IDisposable
         try
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, release.DownloadUri);
-            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+            using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
             response.EnsureSuccessStatusCode();
             var total = response.Content.Headers.ContentLength ?? release.AssetSize;
-            await using var input = await response.Content.ReadAsStreamAsync(token);
-            await using var output = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024, true);
-            var buffer = new byte[128 * 1024];
-            long received = 0;
-            int read;
-            while ((read = await input.ReadAsync(buffer, token)) > 0)
+            await using (var input = await response.Content.ReadAsStreamAsync(token))
+            await using (var output = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024, true))
             {
-                await output.WriteAsync(buffer.AsMemory(0, read), token);
-                received += read;
-                if (total > 0) progress?.Report(Math.Clamp(received * 100d / total, 0, 100));
+                var buffer = new byte[128 * 1024];
+                long received = 0;
+                int read;
+                while ((read = await input.ReadAsync(buffer, token)) > 0)
+                {
+                    await output.WriteAsync(buffer.AsMemory(0, read), token);
+                    received += read;
+                    if (total > 0) progress?.Report(Math.Clamp(received * 100d / total, 0, 100));
+                }
+                await output.FlushAsync(token);
             }
-            await output.FlushAsync(token);
 
             var expected = ExtractSha256(release.AssetDigest);
             if (expected.Length == 0)
                 throw new InvalidDataException("Release 未提供更新文件 SHA-256 摘要。");
-            await using var verifyStream = File.OpenRead(tempPath);
-            var actual = Convert.ToHexString(await SHA256.HashDataAsync(verifyStream, token));
+
+            string actual;
+            await using (var verifyStream = File.OpenRead(tempPath))
+            {
+                actual = Convert.ToHexString(await SHA256.HashDataAsync(verifyStream, token));
+            }
             if (!string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("更新文件 SHA-256 校验失败。");
+
             File.Move(tempPath, finalPath, overwrite: true);
             return finalPath;
         }
@@ -221,6 +239,7 @@ public sealed class UpdateService : IDisposable
 
     public void Dispose()
     {
-        // HttpClient is shared for the process lifetime.
+        if (_ownsHttp)
+            _http.Dispose();
     }
 }
