@@ -3599,8 +3599,26 @@ public sealed class DashenStatsClient : IDisposable
         foreach (var k in keys)
         {
             if (!TryGetProp(obj, k, out var v)) continue;
-            if (v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out val)) return true;
-            if (v.ValueKind == JsonValueKind.String && int.TryParse(v.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out val)) return true;
+            if (v.ValueKind == JsonValueKind.Number)
+            {
+                if (v.TryGetInt32(out val)) return true;
+                if (v.TryGetDouble(out var d) && double.IsFinite(d) && d >= int.MinValue && d <= int.MaxValue)
+                {
+                    val = (int)Math.Round(d, MidpointRounding.AwayFromZero);
+                    return true;
+                }
+            }
+            if (v.ValueKind == JsonValueKind.String)
+            {
+                var s = v.GetString()?.Trim();
+                if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out val)) return true;
+                if (double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var d) &&
+                    double.IsFinite(d) && d >= int.MinValue && d <= int.MaxValue)
+                {
+                    val = (int)Math.Round(d, MidpointRounding.AwayFromZero);
+                    return true;
+                }
+            }
         }
         val = 0;
         return false;
@@ -3613,8 +3631,20 @@ public sealed class DashenStatsClient : IDisposable
         foreach (var k in keys)
         {
             if (!TryGetProp(obj, k, out var v)) continue;
-            if (v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var l)) return l;
-            if (v.ValueKind == JsonValueKind.String && long.TryParse(v.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out l)) return l;
+            if (v.ValueKind == JsonValueKind.Number)
+            {
+                if (v.TryGetInt64(out var l)) return l;
+                if (v.TryGetDouble(out var d) && double.IsFinite(d) && d >= -9e18 && d <= 9e18)
+                    return (long)Math.Round(d, MidpointRounding.AwayFromZero);
+            }
+            if (v.ValueKind == JsonValueKind.String)
+            {
+                var s = v.GetString()?.Trim();
+                if (long.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var l)) return l;
+                if (double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var d) &&
+                    double.IsFinite(d) && d >= -9e18 && d <= 9e18)
+                    return (long)Math.Round(d, MidpointRounding.AwayFromZero);
+            }
         }
         return 0;
     }

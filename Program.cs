@@ -383,10 +383,10 @@ internal static class Program
                 {
                     Ok = true,
                     HasUpdate = false,
-                    CurrentVersion = "1.3.1",
+                    CurrentVersion = "1.3.2",
                     Edition = "Lite",
-                    LatestVersion = "1.3.1",
-                    Message = "当前已是最新版本（v1.3.1 · Lite）"
+                    LatestVersion = "1.3.2",
+                    Message = "当前已是最新版本（v1.3.2 · Lite）"
                 }),
                 openPlayerWindow: req => capturedPlayerWindow = req);
             server.Start();
@@ -409,7 +409,7 @@ internal static class Program
                 var statusRoot = statusDoc.RootElement;
                 var appVersion = statusRoot.GetProperty("appVersion").GetString();
                 var appEdition = statusRoot.GetProperty("appEdition").GetString();
-                if (appVersion != "1.3.1" || appEdition is not ("Lite" or "Full"))
+                if (appVersion != "1.3.2" || appEdition is not ("Lite" or "Full"))
                     throw new InvalidOperationException($"Unexpected appVersion/appEdition in /api/status: {appVersion} / {appEdition}");
             }
 
@@ -423,8 +423,8 @@ internal static class Program
                 var uRoot = updateCheckDoc.RootElement;
                 if (!uRoot.GetProperty("ok").GetBoolean() ||
                     uRoot.GetProperty("hasUpdate").GetBoolean() ||
-                    uRoot.GetProperty("currentVersion").GetString() != "1.3.1" ||
-                    uRoot.GetProperty("message").GetString() != "当前已是最新版本（v1.3.1 · Lite）")
+                    uRoot.GetProperty("currentVersion").GetString() != "1.3.2" ||
+                    uRoot.GetProperty("message").GetString() != "当前已是最新版本（v1.3.2 · Lite）")
                     throw new InvalidOperationException($"POST /api/update/check response unexpected: {updateCheckJson}");
             }
 
@@ -1162,13 +1162,13 @@ internal static class Program
                     throw new InvalidOperationException($"Iteration 4 ParseShareReport numeric dateRange/gameTimeMs/partner failed: range={shNum.DateRange}, sec={shNum.GameTimeSec}");
             }
 
-            const string regMatchMaxJson = "{\"code\":0,\"data\":{\"mapName\":\"国王大道\",\"teammateList\":[{\"battleTag\":\"MaxP#1\",\"customerToken\":\"c-max\",\"heroName\":\"Reinhardt\",\"role\":\"tank\",\"killMax\":true,\"heroDamageMax\":true,\"cureMax\":false,\"resistDamageMax\":true,\"damageTaken\":15000,\"healingTaken\":12000}],\"enemyList\":[]}}";
+            const string regMatchMaxJson = "{\"code\":0,\"data\":{\"mapName\":\"国王大道\",\"teammateList\":[{\"battleTag\":\"MaxP#1\",\"customerToken\":\"c-max\",\"heroName\":\"Reinhardt\",\"role\":\"tank\",\"killMax\":true,\"heroDamageMax\":true,\"cureMax\":false,\"resistDamageMax\":true,\"damageTaken\":15000.0,\"healingTaken\":12000.6}],\"enemyList\":[]}}";
             using (var rDetDoc = JsonDocument.Parse(regMatchMaxJson))
             {
                 var detMax = DashenStatsClient.ParseMatchDetail("m-max-1", rDetDoc.RootElement, "sport", "c-max");
                 if (detMax.Allies.Count != 1 || !detMax.Allies[0].KillMax || !detMax.Allies[0].HeroDamageMax ||
                     detMax.Allies[0].CureMax || !detMax.Allies[0].ResistDamageMax ||
-                    detMax.Allies[0].DamageTaken != 15000 || detMax.Allies[0].HealingTaken != 12000)
+                    detMax.Allies[0].DamageTaken != 15000 || detMax.Allies[0].HealingTaken != 12001)
                     throw new InvalidOperationException("Iteration 4 ParseMatchDetail player *Max or taken stats failed.");
             }
 
