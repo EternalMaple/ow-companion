@@ -23,6 +23,7 @@ public sealed partial class FfmpegService
 
     private readonly ConcurrentDictionary<string, ActiveJob> _jobs = new();
     private readonly ConcurrentDictionary<string, AutoCutResult> _autoCutCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, VideoProbeInfo> _probeCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _thumbGate = new(2, 2);
     private static readonly object _extractLock = new();
     private const string EmbeddedFfmpegResourceName = "OwPotgManager.Embedded.ffmpeg.exe.gz";
@@ -32,6 +33,24 @@ public sealed partial class FfmpegService
 
     [GeneratedRegex(@"time=(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)")]
     private static partial Regex TimeRegex();
+
+    [GeneratedRegex(@"Audio:\s*", RegexOptions.IgnoreCase)]
+    private static partial Regex AudioStreamRegex();
+
+    [GeneratedRegex(@"bitrate:\s*(\d+)\s*kb/s", RegexOptions.IgnoreCase)]
+    private static partial Regex BitrateRegex();
+
+    [GeneratedRegex(@"Stream\s+#\d+:\d+[^:]*:\s*Video:\s*([A-Za-z0-9_+-]+)([^\r\n]*)", RegexOptions.IgnoreCase)]
+    private static partial Regex VideoStreamRegex();
+
+    [GeneratedRegex(@",\s*(\d{2,5})x(\d{2,5})(?:\s|\[|,|$)")]
+    private static partial Regex ResolutionRegex();
+
+    [GeneratedRegex(@"(\d+(?:\.\d+)?)\s*(?:fps|tbr)", RegexOptions.IgnoreCase)]
+    private static partial Regex FpsRegex();
+
+    [GeneratedRegex(@"Stream\s+#\d+:\d+[^:]*:\s*Audio:\s*([A-Za-z0-9_+-]+)", RegexOptions.IgnoreCase)]
+    private static partial Regex AudioStreamDetailRegex();
 
     [GeneratedRegex(@"lavfi\.scd\.score:\s*([0-9.]+),\s*lavfi\.scd\.time:\s*([0-9.]+)")]
     private static partial Regex ScdRegex();
@@ -185,6 +204,116 @@ public sealed partial class FfmpegService
         }
     }
 
+    public async Task<bool> CaptureCustomThumbnailAsync(
+        string ffmpegPath,
+        string videoPath,
+        string thumbPath,
+        double timeSec,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(ffmpegPath) || !File.Exists(ffmpegPath) || !File.Exists(videoPath))
+            return false;
+
+        var safeSec = double.IsFinite(timeSec) && timeSec > 0 ? timeSec : 0;
+        var dir = Path.GetDirectoryName(thumbPath);
+        if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
+        var tmp = thumbPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        var args = string.Create(
+            CultureInfo.InvariantCulture,
+            $"-nostdin -y -ss {safeSec:F2} -i \"{videoPath}\" -frames:v 1 -vf \"scale=480:-1\" -q:v 3 -f image2 -c:v mjpeg \"{tmp}\"");
+        var psi = new ProcessStartInfo
+        {
+            FileName = ffmpegPath,
+            Arguments = args,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardError = true,
+            RedirectStandardOutput = false
+        };
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(25));
+        var runCt = timeoutCts.Token;
+
+        try
+        {
+            runCt.ThrowIfCancellationRequested();
+            using var proc = Process.Start(psi);
+            if (proc == null) return false;
+            using var registration = runCt.Register(() => StopProcess(proc));
+            await Task.WhenAll(proc.WaitForExitAsync(), proc.StandardError.ReadToEndAsync());
+            runCt.ThrowIfCancellationRequested();
+            if (proc.ExitCode != 0 || !File.Exists(tmp) || new FileInfo(tmp).Length == 0)
+                return false;
+
+            File.Move(tmp, thumbPath, overwrite: true);
+            return true;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return false;
+        }
+        finally
+        {
+            TryDelete(tmp);
+        }
+    }
+
+    public async Task<bool> CaptureSnapshotPngAsync(
+        string ffmpegPath,
+        string videoPath,
+        string outputPngPath,
+        double timeSec,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(ffmpegPath) || !File.Exists(ffmpegPath) || !File.Exists(videoPath))
+            return false;
+
+        var safeSec = double.IsFinite(timeSec) && timeSec > 0 ? timeSec : 0;
+        var dir = Path.GetDirectoryName(outputPngPath);
+        if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
+        var tmp = outputPngPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        var args = string.Create(
+            CultureInfo.InvariantCulture,
+            $"-nostdin -y -ss {safeSec:F2} -i \"{videoPath}\" -frames:v 1 -f image2 -c:v png \"{tmp}\"");
+        var psi = new ProcessStartInfo
+        {
+            FileName = ffmpegPath,
+            Arguments = args,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardError = true,
+            RedirectStandardOutput = false
+        };
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(25));
+        var runCt = timeoutCts.Token;
+
+        try
+        {
+            runCt.ThrowIfCancellationRequested();
+            using var proc = Process.Start(psi);
+            if (proc == null) return false;
+            using var registration = runCt.Register(() => StopProcess(proc));
+            await Task.WhenAll(proc.WaitForExitAsync(), proc.StandardError.ReadToEndAsync());
+            runCt.ThrowIfCancellationRequested();
+            if (proc.ExitCode != 0 || !File.Exists(tmp) || new FileInfo(tmp).Length == 0)
+                return false;
+
+            File.Move(tmp, outputPngPath, overwrite: true);
+            return true;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return false;
+        }
+        finally
+        {
+            TryDelete(tmp);
+        }
+    }
+
     private static string GetExportExtension(string mode, string sourcePath)
     {
         if (string.Equals(mode, "gif", StringComparison.OrdinalIgnoreCase)) return ".gif";
@@ -201,6 +330,181 @@ public sealed partial class FfmpegService
 
     private static async Task<double> ProbeDurationSecondsAsync(string ffmpegPath, string videoPath, CancellationToken ct)
     {
+        var (duration, _) = await ProbeMediaInfoAsync(ffmpegPath, videoPath, ct);
+        return duration;
+    }
+
+    internal static VideoProbeInfo ParseProbeStderr(string stderr, long fileSizeBytes)
+    {
+        var info = new VideoProbeInfo
+        {
+            FileSizeBytes = fileSizeBytes >= 0 ? fileSizeBytes : 0
+        };
+
+        if (string.IsNullOrEmpty(stderr))
+            return info;
+
+        var dm = DurationRegex().Match(stderr);
+        if (dm.Success)
+        {
+            var dur = ParseTimeSpanSeconds(dm);
+            if (double.IsFinite(dur) && dur >= 0)
+                info.DurationSec = Math.Round(dur, 2);
+        }
+
+        var bm = BitrateRegex().Match(stderr);
+        if (bm.Success && int.TryParse(bm.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var kbps) && kbps > 0)
+        {
+            info.BitrateKbps = kbps;
+        }
+
+        var vm = VideoStreamRegex().Match(stderr);
+        if (vm.Success)
+        {
+            info.VideoCodec = NormalizeVideoCodec(vm.Groups[1].Value);
+            var vLineRest = vm.Groups[2].Value;
+
+            var rm = ResolutionRegex().Match(vLineRest);
+            if (rm.Success &&
+                int.TryParse(rm.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var w) &&
+                int.TryParse(rm.Groups[2].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var h) &&
+                w > 0 && h > 0)
+            {
+                info.Width = w;
+                info.Height = h;
+            }
+
+            var fm = FpsRegex().Match(vLineRest);
+            if (fm.Success &&
+                double.TryParse(fm.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var fps) &&
+                double.IsFinite(fps) && fps > 0 && fps <= 1000)
+            {
+                info.Fps = Math.Round(fps, 2);
+            }
+        }
+
+        var am = AudioStreamDetailRegex().Match(stderr);
+        if (am.Success)
+        {
+            info.HasAudio = true;
+            info.AudioCodec = NormalizeAudioCodec(am.Groups[1].Value);
+        }
+
+        info.Available = info.DurationSec > 0 || (info.Width > 0 && info.Height > 0);
+        return info;
+    }
+
+    private static string NormalizeVideoCodec(string raw)
+    {
+        var lower = raw.Trim().ToLowerInvariant();
+        return lower switch
+        {
+            "h264" => "H.264",
+            "hevc" => "HEVC",
+            "vp9" => "VP9",
+            "av1" => "AV1",
+            _ => lower.ToUpperInvariant()
+        };
+    }
+
+    private static string NormalizeAudioCodec(string raw)
+    {
+        var lower = raw.Trim().ToLowerInvariant();
+        if (lower.StartsWith("pcm_", StringComparison.Ordinal))
+            return "PCM";
+        return lower switch
+        {
+            "aac" => "AAC",
+            "opus" => "Opus",
+            "mp3" => "MP3",
+            _ => lower.ToUpperInvariant()
+        };
+    }
+
+    public async Task<VideoProbeInfo> ProbeVideoInfoAsync(string ffmpegPath, string videoPath, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(videoPath) || !File.Exists(videoPath))
+            return new VideoProbeInfo { Available = false, Message = "找不到视频文件" };
+
+        var fi = new FileInfo(videoPath);
+        if (string.IsNullOrWhiteSpace(ffmpegPath) || !File.Exists(ffmpegPath))
+            return new VideoProbeInfo { Available = false, FileSizeBytes = fi.Length, Message = "未检测到 FFmpeg，无法探测详细参数" };
+
+        var cacheKey = $"{fi.FullName}|{fi.Length}|{fi.LastWriteTimeUtc.Ticks}";
+        if (_probeCache.TryGetValue(cacheKey, out var cached))
+            return CloneProbeInfo(cached);
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(8));
+
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = ffmpegPath,
+                Arguments = $"-nostdin -hide_banner -i \"{fi.FullName}\"",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardError = true,
+                RedirectStandardOutput = false,
+                StandardErrorEncoding = Encoding.UTF8
+            };
+            using var proc = Process.Start(psi);
+            if (proc == null)
+                return new VideoProbeInfo { Available = false, FileSizeBytes = fi.Length, Message = "无法启动 FFmpeg 进程" };
+
+            using var registration = timeoutCts.Token.Register(() => StopProcess(proc));
+            var stderrTask = proc.StandardError.ReadToEndAsync();
+            await Task.WhenAll(proc.WaitForExitAsync(), stderrTask);
+            ct.ThrowIfCancellationRequested();
+
+            // Note: ffmpeg -i without output file normally exits with code 1.
+            var info = ParseProbeStderr(stderrTask.Result, fi.Length);
+            if (info.Available)
+            {
+                _probeCache[cacheKey] = info;
+            }
+            else if (timeoutCts.IsCancellationRequested)
+            {
+                info.Message = "FFmpeg 探测超时";
+            }
+            else
+            {
+                info.Message = "未能从 FFmpeg 输出中解析视频流参数";
+            }
+            return CloneProbeInfo(info);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return new VideoProbeInfo { Available = false, FileSizeBytes = fi.Length, Message = "FFmpeg 探测超时" };
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return new VideoProbeInfo { Available = false, FileSizeBytes = fi.Length, Message = $"探测失败：{ex.Message}" };
+        }
+    }
+
+    private static VideoProbeInfo CloneProbeInfo(VideoProbeInfo src) => new()
+    {
+        Available = src.Available,
+        DurationSec = src.DurationSec,
+        Width = src.Width,
+        Height = src.Height,
+        Fps = src.Fps,
+        BitrateKbps = src.BitrateKbps,
+        VideoCodec = src.VideoCodec,
+        AudioCodec = src.AudioCodec,
+        HasAudio = src.HasAudio,
+        FileSizeBytes = src.FileSizeBytes,
+        Message = src.Message
+    };
+
+    private static async Task<(double DurationSec, bool HasAudio)> ProbeMediaInfoAsync(string ffmpegPath, string videoPath, CancellationToken ct)
+    {
         try
         {
             var psi = new ProcessStartInfo
@@ -214,16 +518,19 @@ public sealed partial class FfmpegService
                 StandardErrorEncoding = Encoding.UTF8
             };
             using var proc = Process.Start(psi);
-            if (proc == null) return 0;
+            if (proc == null) return (0, true);
             using var registration = ct.Register(() => StopProcess(proc));
             var stderrTask = proc.StandardError.ReadToEndAsync();
             await Task.WhenAll(proc.WaitForExitAsync(), stderrTask);
-            var m = DurationRegex().Match(stderrTask.Result);
-            return m.Success ? ParseTimeSpanSeconds(m) : 0;
+            var stderr = stderrTask.Result;
+            var m = DurationRegex().Match(stderr);
+            var duration = m.Success ? ParseTimeSpanSeconds(m) : 0;
+            var hasAudio = AudioStreamRegex().IsMatch(stderr);
+            return (duration, hasAudio);
         }
         catch
         {
-            return 0;
+            return (0, true);
         }
     }
 
@@ -316,6 +623,276 @@ public sealed partial class FfmpegService
         var initialStatus = CloneStatus(job.Status);
         _ = Task.Run(() => ExecuteExportAsync(job, sourceVideoPath, outputPath, req, ffmpeg, onCompletedCopyToClipboard));
         return initialStatus;
+    }
+
+    public ExportJobStatus StartConcatJob(
+        IReadOnlyList<string> sourceVideoPaths,
+        ConcatExportRequest req,
+        FfmpegResolution ffmpeg,
+        Action<string>? onCompletedCopyToClipboard = null)
+    {
+        if (sourceVideoPaths == null || sourceVideoPaths.Count < 2 || sourceVideoPaths.Count > 15)
+            throw new ArgumentException("合集拼接需选择 2 至 15 个有效视频。", nameof(sourceVideoPaths));
+
+        var job = new ActiveJob();
+        var jobId = Guid.NewGuid().ToString("N")[..12];
+        job.Status.JobId = jobId;
+        job.Status.State = "running";
+        job.Status.Message = "准备拼接合集...";
+        job.Status.SourceSizeBytes = sourceVideoPaths.Sum(p => File.Exists(p) ? new FileInfo(p).Length : 0);
+
+        string outDir;
+        if (req.OutputToClipboard)
+        {
+            outDir = ClipboardTempDir;
+            job.Status.IsTempClipboardFile = true;
+        }
+        else
+        {
+            outDir = string.IsNullOrWhiteSpace(req.OutputDir)
+                ? Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)
+                : req.OutputDir;
+        }
+        Directory.CreateDirectory(outDir);
+
+        var defaultName = string.IsNullOrWhiteSpace(req.OutputName)
+            ? $"OW_Highlight_Concat_{DateTime.Now:yyyyMMdd_HHmmss}"
+            : req.OutputName;
+        var outputPath = req.OutputToClipboard
+            ? ResolveTempOutputPath(outDir, defaultName, overwrite: false, ".mp4")
+            : ResolveOutputPath(outDir, defaultName, overwrite: false, ".mp4");
+        job.Status.OutputPath = outputPath;
+
+        if (!ffmpeg.Available)
+        {
+            job.Status.State = "failed";
+            job.Status.Message = "未检测到 ffmpeg.exe，无法拼接多段视频。请在设置中配置 ffmpeg.exe。";
+            job.Cts.Dispose();
+            _jobs[jobId] = job;
+            return CloneStatus(job.Status);
+        }
+
+        _jobs[jobId] = job;
+        var initialStatus = CloneStatus(job.Status);
+        _ = Task.Run(() => ExecuteConcatAsync(job, sourceVideoPaths, outputPath, req, ffmpeg, onCompletedCopyToClipboard));
+        return initialStatus;
+    }
+
+    private static async Task ExecuteConcatAsync(
+        ActiveJob job,
+        IReadOnlyList<string> sourceVideoPaths,
+        string outputPath,
+        ConcatExportRequest req,
+        FfmpegResolution ffmpeg,
+        Action<string>? onCompletedCopyToClipboard)
+    {
+        var directory = Path.GetDirectoryName(outputPath)!;
+        var tempPath = Path.Combine(directory, $".ow-{Guid.NewGuid():N}.tmp");
+        try
+        {
+            job.Cts.Token.ThrowIfCancellationRequested();
+            lock (job) job.Status.Message = $"正在分析 {sourceVideoPaths.Count} 段视频信息...";
+
+            var clips = new List<(string Path, double StartSec, double DurationSec, bool HasAudio)>(sourceVideoPaths.Count);
+            double totalDurationSec = 0;
+            foreach (var path in sourceVideoPaths)
+            {
+                job.Cts.Token.ThrowIfCancellationRequested();
+                var (dur, hasAudio) = await ProbeMediaInfoAsync(ffmpeg.Path, path, job.Cts.Token);
+                var safeIntro = double.IsFinite(req.IntroSec) ? Math.Clamp(req.IntroSec, 0, 3600) : 0;
+                var safeOutro = double.IsFinite(req.OutroSec) ? Math.Clamp(req.OutroSec, 0, 3600) : 0;
+                var start = req.TrimIntro && safeIntro > 0.05 ? safeIntro : 0;
+                var end = req.TrimOutro && safeOutro > 0.05 && dur > start + safeOutro + 1.0
+                    ? dur - safeOutro
+                    : (dur > 0 ? dur : 0);
+                if (dur > 0 && start >= dur - 0.8)
+                {
+                    start = 0;
+                    end = dur;
+                }
+                var segDur = end > start ? end - start : (dur > 0 ? dur : 0);
+                clips.Add((path, start, segDur, hasAudio));
+                totalDurationSec += segDur > 0 ? segDur : 15.0;
+            }
+
+            var args = BuildConcatFfmpegArgs(clips, tempPath, req, totalDurationSec);
+            var psi = new ProcessStartInfo
+            {
+                FileName = ffmpeg.Path,
+                Arguments = args,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardError = true,
+                RedirectStandardOutput = false,
+                StandardErrorEncoding = Encoding.UTF8
+            };
+
+            using var proc = Process.Start(psi) ?? throw new InvalidOperationException("无法启动 ffmpeg 进程。");
+            using var registration = job.Cts.Token.Register(() => StopProcess(proc));
+            lock (job) job.Status.Message = $"正在拼接压制 {clips.Count} 段高光...";
+
+            var lastErrors = new Queue<string>(10);
+            while (await proc.StandardError.ReadLineAsync() is { } line)
+            {
+                if (lastErrors.Count >= 10) lastErrors.Dequeue();
+                lastErrors.Enqueue(line);
+
+                var tm = TimeRegex().Match(line);
+                if (tm.Success && totalDurationSec > 0)
+                {
+                    var cur = ParseTimeSpanSeconds(tm);
+                    var ratio = Math.Clamp(cur / totalDurationSec, 0, 1);
+                    lock (job) job.Status.ProgressPercent = Math.Round(Math.Clamp(ratio * 100.0, 0, 99.5), 1);
+                }
+            }
+
+            await proc.WaitForExitAsync();
+            job.Cts.Token.ThrowIfCancellationRequested();
+            if (proc.ExitCode != 0)
+                throw new IOException($"拼接失败 (ExitCode {proc.ExitCode})：" + string.Join(" | ", lastErrors.TakeLast(3)));
+
+            var bytes = new FileInfo(tempPath).Length;
+            if (bytes <= 0) throw new InvalidDataException("导出文件为空。");
+            if (req.TargetSizeMb is >= 1 and <= 500)
+            {
+                var limit = Math.Clamp(req.TargetSizeMb.Value, 1.0, 500.0);
+                if (bytes > limit * 1024 * 1024)
+                    throw new InvalidDataException($"成品超过 {limit} MB 上限，请减少片段或调高目标体积。");
+            }
+
+            string? publishedPath = null;
+            lock (job)
+            {
+                job.Cts.Token.ThrowIfCancellationRequested();
+                job.Status.OutputPath = PublishExport(tempPath, outputPath, overwrite: false);
+                publishedPath = job.Status.OutputPath;
+                job.Published = true;
+                job.Status.OutputSizeBytes = bytes;
+            }
+
+            var message = "合集拼接完成！";
+            var copied = false;
+            if (req.OutputToClipboard && onCompletedCopyToClipboard != null && publishedPath != null)
+            {
+                try
+                {
+                    onCompletedCopyToClipboard(publishedPath);
+                    copied = true;
+                    message += " 已自动复制到剪贴板（关闭软件后自动清理临时文件）";
+                }
+                catch (Exception ex)
+                {
+                    message += $" 自动复制到剪贴板失败（{ex.Message}），请手动点击复制按钮。";
+                }
+            }
+
+            lock (job)
+            {
+                job.Status.CopiedToClipboard = copied;
+                job.Status.ProgressPercent = 100;
+                job.Status.Message = message;
+                job.Status.State = "completed";
+            }
+        }
+        catch (Exception ex)
+        {
+            TryDelete(tempPath);
+            lock (job)
+            {
+                var cancelled = job.Cts.IsCancellationRequested;
+                job.Status.State = cancelled ? "cancelled" : "failed";
+                job.Status.Message = cancelled ? "已取消拼接。" : $"拼接异常：{ex.Message}";
+            }
+        }
+        finally
+        {
+            job.Cts.Dispose();
+        }
+    }
+
+    internal static string BuildConcatFfmpegArgs(
+        IReadOnlyList<(string Path, double StartSec, double DurationSec, bool HasAudio)> clips,
+        string tempPath,
+        ConcatExportRequest req,
+        double totalDurationSec)
+    {
+        var (w, h) = req.CustomResolution == "720" ? (1280, 720) : (1920, 1080);
+        var fps = req.CustomFps == "30" ? 30 : 60;
+        var audioMode = (req.AudioMode ?? "keep").ToLowerInvariant();
+        var isMute = audioMode == "mute";
+        var isNormalize = audioMode == "normalize";
+
+        var inputs = new StringBuilder();
+        var filterSteps = new List<string>();
+        var concatInputs = new StringBuilder();
+
+        for (var i = 0; i < clips.Count; i++)
+        {
+            var clip = clips[i];
+            if (clip.StartSec > 0.05)
+                inputs.Append(CultureInfo.InvariantCulture, $"-ss {clip.StartSec:F2} ");
+            if (clip.DurationSec > 0.05)
+                inputs.Append(CultureInfo.InvariantCulture, $"-t {clip.DurationSec:F2} ");
+            inputs.Append(CultureInfo.InvariantCulture, $"-i \"{clip.Path}\" ");
+
+            filterSteps.Add($"[{i}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps={fps},format=yuv420p[v{i}]");
+            if (isMute)
+            {
+                concatInputs.Append($"[v{i}]");
+            }
+            else
+            {
+                if (clip.HasAudio)
+                {
+                    filterSteps.Add($"[{i}:a]aresample=48000,aformat=channel_layouts=stereo[a{i}]");
+                }
+                else
+                {
+                    var nullDur = clip.DurationSec > 0.05 ? clip.DurationSec : 15.0;
+                    filterSteps.Add(string.Create(CultureInfo.InvariantCulture, $"anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration={nullDur:F2}[a{i}]"));
+                }
+                concatInputs.Append($"[v{i}][a{i}]");
+            }
+        }
+
+        string mapAndAudioArgs;
+        int audioKbps;
+        string rateArgs;
+        if (req.TargetSizeMb is >= 1 and <= 500)
+        {
+            var (vKbps, aKbps) = ComputeTargetBitrate(req.TargetSizeMb.Value, totalDurationSec, req.AudioMode);
+            audioKbps = aKbps;
+            var maxRate = (int)Math.Round(vKbps * 1.15);
+            var bufSize = (int)Math.Round(vKbps * 1.5);
+            rateArgs = string.Create(
+                CultureInfo.InvariantCulture,
+                $"-preset fast -b:v {vKbps}k -maxrate {maxRate}k -bufsize {bufSize}k");
+        }
+        else
+        {
+            audioKbps = isMute ? 0 : 160;
+            var crf = Math.Clamp(req.CustomCrf, 14, 36);
+            rateArgs = string.Create(CultureInfo.InvariantCulture, $"-preset fast -crf {crf}");
+        }
+
+        if (isMute)
+        {
+            filterSteps.Add($"{concatInputs}concat=n={clips.Count}:v=1:a=0[vout]");
+            mapAndAudioArgs = "-map \"[vout]\" -an";
+        }
+        else if (isNormalize)
+        {
+            filterSteps.Add($"{concatInputs}concat=n={clips.Count}:v=1:a=1[vout][araw]");
+            filterSteps.Add("[araw]loudnorm=I=-16:TP=-1.5:LRA=11[aout]");
+            mapAndAudioArgs = string.Create(CultureInfo.InvariantCulture, $"-map \"[vout]\" -map \"[aout]\" -c:a aac -b:a {audioKbps}k");
+        }
+        else
+        {
+            filterSteps.Add($"{concatInputs}concat=n={clips.Count}:v=1:a=1[vout][araw]");
+            mapAndAudioArgs = string.Create(CultureInfo.InvariantCulture, $"-map \"[vout]\" -map \"[araw]\" -c:a aac -b:a {audioKbps}k");
+        }
+
+        return $"-nostdin -y {inputs}-filter_complex \"{string.Join(';', filterSteps)}\" {mapAndAudioArgs} -c:v libx264 {rateArgs} -pix_fmt yuv420p -movflags +faststart -f mp4 \"{tempPath}\"";
     }
 
     public ExportJobStatus? GetJobStatus(string jobId)
@@ -557,11 +1134,14 @@ public sealed partial class FfmpegService
         }
 
         double? effectiveDurationSec = null;
+        var speed = string.Equals(req.Mode, "copy", StringComparison.OrdinalIgnoreCase)
+            ? 1.0
+            : NormalizeExportSpeed(req.Speed);
         if (probedDuration > 0 || effectiveEnd.HasValue)
         {
             var startVal = effectiveStart ?? 0;
             var endVal = effectiveEnd ?? (probedDuration > 0 ? probedDuration : startVal + 15.0);
-            effectiveDurationSec = Math.Max(0.5, endVal - startVal);
+            effectiveDurationSec = Math.Max(0.5, (endVal - startVal) / speed);
         }
 
         job.Cts.Token.ThrowIfCancellationRequested();
@@ -590,7 +1170,7 @@ public sealed partial class FfmpegService
         {
             var startS = effectiveStart ?? 0;
             var endS = effectiveEnd.HasValue ? Math.Min(effectiveEnd.Value, probedDuration) : probedDuration;
-            totalSeconds = Math.Max(0.2, endS - startS);
+            totalSeconds = Math.Max(0.2, (endS - startS) / speed);
             if (isGifPalette)
                 lock (job) job.Status.ProgressPercent = 12;
         }
@@ -609,7 +1189,7 @@ public sealed partial class FfmpegService
                     var fullDur = ParseTimeSpanSeconds(dm);
                     var startS = effectiveStart ?? 0;
                     var endS = effectiveEnd.HasValue ? Math.Min(effectiveEnd.Value, fullDur) : fullDur;
-                    totalSeconds = Math.Max(0.2, endS - startS);
+                    totalSeconds = Math.Max(0.2, (endS - startS) / speed);
                     if (isGifPalette)
                         lock (job) job.Status.ProgressPercent = 12;
                 }
@@ -631,17 +1211,21 @@ public sealed partial class FfmpegService
             throw new IOException($"压制失败 (ExitCode {proc.ExitCode})：" + string.Join(" | ", lastErrors.TakeLast(3)));
     }
 
-    public static (int VideoKbps, int AudioKbps) ComputeTargetBitrate(double targetMb, double durationSec)
+    public static (int VideoKbps, int AudioKbps) ComputeTargetBitrate(double targetMb, double durationSec) =>
+        ComputeTargetBitrate(targetMb, durationSec, "keep");
+
+    public static (int VideoKbps, int AudioKbps) ComputeTargetBitrate(double targetMb, double durationSec, string? audioMode)
     {
         var safeDur = Math.Max(1.0, durationSec);
-        var audioKbps = targetMb <= 12.0 ? 96 : 128;
+        var isMute = string.Equals(audioMode, "mute", StringComparison.OrdinalIgnoreCase);
+        var audioKbps = isMute ? 0 : (targetMb <= 12.0 ? 96 : 128);
         // 为容器开销和码率波动预留 8%，成品发布前再校验实际字节数。
         var totalKbps = (int)Math.Floor(targetMb * 8192.0 * 0.92 / safeDur);
         var videoKbps = Math.Max(250, totalKbps - audioKbps);
         return (videoKbps, audioKbps);
     }
 
-    private static string BuildFfmpegArgs(
+    internal static string BuildFfmpegArgs(
         string src,
         string dst,
         ExportRequest req,
@@ -649,6 +1233,10 @@ public sealed partial class FfmpegService
         double? effectiveEnd,
         double? effectiveDurationSec = null)
     {
+        var isCopy = string.Equals(req.Mode, "copy", StringComparison.OrdinalIgnoreCase);
+        var speed = isCopy ? 1.0 : NormalizeExportSpeed(req.Speed);
+        var hasSpeedChange = Math.Abs(speed - 1.0) >= 0.01;
+
         var trimBefore = new StringBuilder();
         var trimDuration = string.Empty;
         if (effectiveStart is > 0.05)
@@ -660,7 +1248,10 @@ public sealed partial class FfmpegService
             var start = effectiveStart is > 0.05 ? effectiveStart.Value : 0;
             if (effectiveEnd.Value > start + 0.1)
             {
-                trimDuration = string.Create(CultureInfo.InvariantCulture, $"-t {effectiveEnd.Value - start:F2} ");
+                if (hasSpeedChange)
+                    trimBefore.Append(CultureInfo.InvariantCulture, $"-t {effectiveEnd.Value - start:F2} ");
+                else
+                    trimDuration = string.Create(CultureInfo.InvariantCulture, $"-t {effectiveEnd.Value - start:F2} ");
             }
         }
 
@@ -681,15 +1272,34 @@ public sealed partial class FfmpegService
         return $"-nostdin -n {trimBefore}{inputSkip}-i \"{src}\" {trimDuration}{encodeArgs} -f {format} \"{dst}\"";
     }
 
+    internal static double NormalizeExportSpeed(double raw) =>
+        double.IsFinite(raw) && raw >= 0.5 && raw <= 2.0 ? Math.Round(raw, 2) : 1.0;
+
+    internal static (string VideoSpeedFilter, string AudioSpeedFilter) BuildSpeedFilters(double rawSpeed)
+    {
+        var speed = NormalizeExportSpeed(rawSpeed);
+        if (Math.Abs(speed - 1.0) < 0.01)
+            return (string.Empty, string.Empty);
+
+        var ptsFactor = (1.0 / speed).ToString("F4", CultureInfo.InvariantCulture);
+        var atempo = speed.ToString("F2", CultureInfo.InvariantCulture);
+        return ($"setpts={ptsFactor}*PTS", $"atempo={atempo}");
+    }
+
     public static bool HasVisualTransform(ExportRequest req) =>
         req.Vertical9x16 || req.BlurTopAuthor || req.BlurBottomBattleTag;
 
     public static string BuildVideoFilterArgs(ExportRequest req, string defaultScaleExpr, out bool usesFilterComplex)
     {
+        var (videoSpeedFilter, _) = string.Equals(req.Mode, "copy", StringComparison.OrdinalIgnoreCase)
+            ? (string.Empty, string.Empty)
+            : BuildSpeedFilters(req.Speed);
+        var speedSuffix = string.IsNullOrEmpty(videoSpeedFilter) ? string.Empty : $",{videoSpeedFilter}";
+
         if (!HasVisualTransform(req))
         {
             usesFilterComplex = false;
-            return $"-vf \"{defaultScaleExpr}\"";
+            return $"-vf \"{defaultScaleExpr}{speedSuffix}\"";
         }
 
         usesFilterComplex = true;
@@ -734,22 +1344,25 @@ public sealed partial class FfmpegService
             var (vw, vh) = isHd ? (1080, 1920) : (req.CustomResolution == "540" ? (540, 960) : (720, 1280));
             if (string.Equals(req.VerticalStyle, "center_crop", StringComparison.OrdinalIgnoreCase))
             {
-                steps.Add($"{cur}crop=trunc(ih*9/16/2)*2:trunc(ih/2)*2:trunc((iw-ih*9/16)/2):0,scale={vw}:{vh},setsar=1[vout]");
+                steps.Add($"{cur}crop=trunc(ih*9/16/2)*2:trunc(ih/2)*2:trunc((iw-ih*9/16)/2):0,scale={vw}:{vh},setsar=1{speedSuffix}[vout]");
             }
             else
             {
                 steps.Add($"{cur}split=2[vbg][vfg]");
                 steps.Add($"[vbg]scale={vw}:{vh}:force_original_aspect_ratio=increase,crop={vw}:{vh},boxblur=18:3,eq=brightness=-0.08[vbgb]");
                 steps.Add($"[vfg]scale={vw}:-2[vfgb]");
-                steps.Add("[vbgb][vfgb]overlay=(W-w)/2:(H-h)/2,setsar=1[vout]");
+                steps.Add($"[vbgb][vfgb]overlay=(W-w)/2:(H-h)/2,setsar=1{speedSuffix}[vout]");
             }
         }
         else
         {
-            steps.Add($"{cur}{defaultScaleExpr},setsar=1[vout]");
+            steps.Add($"{cur}{defaultScaleExpr},setsar=1{speedSuffix}[vout]");
         }
 
-        return $"-filter_complex \"{string.Join(';', steps)}\" -map \"[vout]\" -map 0:a?";
+        var isMute = string.Equals(req.AudioMode, "mute", StringComparison.OrdinalIgnoreCase);
+        return isMute
+            ? $"-filter_complex \"{string.Join(';', steps)}\" -map \"[vout]\""
+            : $"-filter_complex \"{string.Join(';', steps)}\" -map \"[vout]\" -map 0:a?";
     }
 
     private static string BuildEncodedVideoArgs(
@@ -760,16 +1373,33 @@ public sealed partial class FfmpegService
         string defaultScaleExpr)
     {
         var filterArg = BuildVideoFilterArgs(req, defaultScaleExpr, out _);
-        return $"-c:v libx264 {rateControlArgs} {filterArg} {fpsPart}-pix_fmt yuv420p -c:a aac -b:a {audioBitrate} -movflags +faststart";
+        var (_, audioSpeedFilter) = string.Equals(req.Mode, "copy", StringComparison.OrdinalIgnoreCase)
+            ? (string.Empty, string.Empty)
+            : BuildSpeedFilters(req.Speed);
+        var audioArgs = (req.AudioMode ?? "keep").ToLowerInvariant() switch
+        {
+            "mute" => "-an",
+            "normalize" => string.IsNullOrEmpty(audioSpeedFilter)
+                ? $"-af \"loudnorm=I=-16:TP=-1.5:LRA=11\" -c:a aac -b:a {audioBitrate}"
+                : $"-af \"{audioSpeedFilter},loudnorm=I=-16:TP=-1.5:LRA=11\" -c:a aac -b:a {audioBitrate}",
+            _ => string.IsNullOrEmpty(audioSpeedFilter)
+                ? $"-c:a aac -b:a {audioBitrate}"
+                : $"-af \"{audioSpeedFilter}\" -c:a aac -b:a {audioBitrate}"
+        };
+        return $"-c:v libx264 {rateControlArgs} {filterArg} {fpsPart}-pix_fmt yuv420p {audioArgs} -movflags +faststart";
     }
 
-    private static string BuildGifArgs(ExportRequest req) =>
-        (req.GifQuality ?? "balanced").ToLowerInvariant() switch
+    private static string BuildGifArgs(ExportRequest req)
+    {
+        var (videoSpeedFilter, _) = BuildSpeedFilters(req.Speed);
+        var speedPrefix = string.IsNullOrEmpty(videoSpeedFilter) ? string.Empty : $"{videoSpeedFilter},";
+        return (req.GifQuality ?? "balanced").ToLowerInvariant() switch
         {
-            "fast" => "-vf \"fps=10,scale='min(360,iw)':-1:flags=fast_bilinear\"",
-            "hd" => "-filter_complex \"fps=10,scale='min(480,iw)':-1:flags=bilinear,split[s0][s1];[s0]fps=2,palettegen=max_colors=96:stats_mode=diff[p];[s1][p]paletteuse=dither=none:diff_mode=rectangle\"",
-            _ => "-filter_complex \"fps=10,scale='min(360,iw)':-1:flags=fast_bilinear,split[s0][s1];[s0]fps=2,palettegen=max_colors=64:stats_mode=diff[p];[s1][p]paletteuse=dither=none:diff_mode=rectangle\""
+            "fast" => $"-vf \"{speedPrefix}fps=10,scale='min(360,iw)':-1:flags=fast_bilinear\"",
+            "hd" => $"-filter_complex \"{speedPrefix}fps=10,scale='min(480,iw)':-1:flags=bilinear,split[s0][s1];[s0]fps=2,palettegen=max_colors=96:stats_mode=diff[p];[s1][p]paletteuse=dither=none:diff_mode=rectangle\"",
+            _ => $"-filter_complex \"{speedPrefix}fps=10,scale='min(360,iw)':-1:flags=fast_bilinear,split[s0][s1];[s0]fps=2,palettegen=max_colors=64:stats_mode=diff[p];[s1][p]paletteuse=dither=none:diff_mode=rectangle\""
         };
+    }
 
     private static string BuildScaleExpr(string? resolution) => resolution switch
     {
@@ -784,7 +1414,7 @@ public sealed partial class FfmpegService
     private static string BuildTargetSizeArgs(ExportRequest req, double durationSec)
     {
         var targetMb = GetTargetSizeMb(req);
-        var (vKbps, aKbps) = ComputeTargetBitrate(targetMb, durationSec);
+        var (vKbps, aKbps) = ComputeTargetBitrate(targetMb, durationSec, req.AudioMode);
         var maxRate = (int)Math.Round(vKbps * 1.15);
         var bufSize = (int)Math.Round(vKbps * 1.5);
         var rateArgs = string.Create(

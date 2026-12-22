@@ -10,12 +10,16 @@ public sealed class MetadataStore
     private readonly string _settingsPath;
     private readonly string _metadataPath;
     private readonly string _controlMemosPath;
+    private readonly string _bookmarksPath;
+    private readonly string _matchNotesPath;
     private readonly string _thumbCacheDir;
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
 
     private AppSettings _settings;
     private Dictionary<string, VideoMetadata> _metadata;
     private List<AccountControlMemo> _controlMemos;
+    private List<DashenBookmarkDto> _bookmarks;
+    private Dictionary<string, DashenMatchNoteDto> _matchNotes;
 
     public MetadataStore(string? customDataDir = null)
     {
@@ -27,6 +31,8 @@ public sealed class MetadataStore
         _settingsPath = Path.Combine(_dataDir, "settings.json");
         _metadataPath = Path.Combine(_dataDir, "metadata.json");
         _controlMemosPath = Path.Combine(_dataDir, "control-memos.json");
+        _bookmarksPath = Path.Combine(_dataDir, "stats-bookmarks.json");
+        _matchNotesPath = Path.Combine(_dataDir, "match-notes.json");
         _thumbCacheDir = Path.Combine(_dataDir, "thumbs");
         Directory.CreateDirectory(_thumbCacheDir);
 
@@ -36,6 +42,11 @@ public sealed class MetadataStore
             ? new Dictionary<string, VideoMetadata>(loaded, StringComparer.OrdinalIgnoreCase)
             : new Dictionary<string, VideoMetadata>(StringComparer.OrdinalIgnoreCase);
         _controlMemos = LoadJson<List<AccountControlMemo>>(_controlMemosPath) ?? new List<AccountControlMemo>();
+        _bookmarks = LoadJson<List<DashenBookmarkDto>>(_bookmarksPath) ?? new List<DashenBookmarkDto>();
+        var loadedMatchNotes = LoadJson<Dictionary<string, DashenMatchNoteDto>>(_matchNotesPath);
+        _matchNotes = loadedMatchNotes != null
+            ? new Dictionary<string, DashenMatchNoteDto>(loadedMatchNotes, StringComparer.Ordinal)
+            : new Dictionary<string, DashenMatchNoteDto>(StringComparer.Ordinal);
     }
 
     public string ThumbCacheDir => _thumbCacheDir;
@@ -81,19 +92,194 @@ public sealed class MetadataStore
         {
             if (_metadata.TryGetValue(videoId, out var meta))
             {
-                return new VideoMetadata
-                {
-                    Alias = meta.Alias,
-                    Hero = meta.Hero,
-                    Map = meta.Map,
-                    Tags = [.. meta.Tags],
-                    Favorite = meta.Favorite,
-                    Notes = meta.Notes
-                };
+                return CloneVideoMetadata(meta);
             }
             return new VideoMetadata();
         }
     }
+
+    public Dictionary<string, VideoMetadata> GetAllMetadataSnapshot()
+    {
+        lock (_lock)
+        {
+            var snapshot = new Dictionary<string, VideoMetadata>(_metadata.Count, StringComparer.OrdinalIgnoreCase);
+            foreach (var (key, value) in _metadata)
+            {
+                snapshot[key] = CloneVideoMetadata(value);
+            }
+            return snapshot;
+        }
+    }
+
+    public (int VideosImported, int BookmarksImported, int MatchNotesImported) ImportBackup(MetadataBackupPayload payload, bool overwriteExisting)
+    {
+        if (payload == null) return (0, 0, 0);
+
+        lock (_lock)
+        {
+            var videosImported = 0;
+            if (payload.Videos is { Count: > 0 })
+            {
+                var invalidChars = Path.GetInvalidFileNameChars();
+                var updated = new Dictionary<string, VideoMetadata>(_metadata, StringComparer.OrdinalIgnoreCase);
+                foreach (var (rawKey, rawMeta) in payload.Videos)
+                {
+                    var key = rawKey?.Trim() ?? string.Empty;
+                    if (string.IsNullOrEmpty(key) ||
+                        key != Path.GetFileName(key) ||
+                        key.IndexOfAny(invalidChars) >= 0 ||
+                        rawMeta == null)
+                    {
+                        continue;
+                    }
+
+                    var hasExisting = updated.TryGetValue(key, out var existing);
+                    if (!overwriteExisting && hasExisting && !IsVideoMetadataEmpty(existing!))
+                        continue;
+
+                    updated[key] = SanitizeVideoMetadata(rawMeta);
+                    videosImported++;
+                }
+
+                if (videosImported > 0)
+                {
+                    SaveJson(_metadataPath, updated);
+                    _metadata = updated;
+                }
+            }
+
+            var bookmarksImported = 0;
+            if (payload.Bookmarks is { Count: > 0 })
+            {
+                var updatedBookmarks = _bookmarks.Select(CloneDashenBookmark).ToList();
+                foreach (var rawBm in payload.Bookmarks)
+                {
+                    if (rawBm == null) continue;
+                    var id = rawBm.Id?.Trim() ?? string.Empty;
+                    var battleTag = rawBm.BattleTag?.Trim() ?? string.Empty;
+                    var customerToken = rawBm.CustomerToken?.Trim() ?? string.Empty;
+                    var bnetId = rawBm.BnetId?.Trim() ?? string.Empty;
+                    var note = rawBm.Note?.Trim() ?? string.Empty;
+                    if (string.IsNullOrEmpty(battleTag) && string.IsNullOrEmpty(customerToken))
+                        continue;
+
+                    var idx = updatedBookmarks.FindIndex(x =>
+                        (!string.IsNullOrEmpty(customerToken) && string.Equals(x.CustomerToken, customerToken, StringComparison.Ordinal)) ||
+                        (!string.IsNullOrEmpty(battleTag) && string.Equals(x.BattleTag, battleTag, StringComparison.OrdinalIgnoreCase)));
+
+                    var addedAt = rawBm.AddedAt == default ? DateTime.UtcNow : rawBm.AddedAt;
+                    if (idx >= 0)
+                    {
+                        if (!overwriteExisting) continue;
+                        var existing = updatedBookmarks[idx];
+                        updatedBookmarks[idx] = new DashenBookmarkDto
+                        {
+                            Id = !string.IsNullOrEmpty(existing.Id) ? existing.Id : (!string.IsNullOrEmpty(id) ? id : Guid.NewGuid().ToString("N")[..12]),
+                            BattleTag = !string.IsNullOrEmpty(battleTag) ? battleTag : existing.BattleTag,
+                            CustomerToken = !string.IsNullOrEmpty(customerToken) ? customerToken : existing.CustomerToken,
+                            BnetId = !string.IsNullOrEmpty(bnetId) ? bnetId : existing.BnetId,
+                            Note = note,
+                            AddedAt = addedAt
+                        };
+                        bookmarksImported++;
+                    }
+                    else
+                    {
+                        if (updatedBookmarks.Count >= 50) continue;
+                        updatedBookmarks.Add(new DashenBookmarkDto
+                        {
+                            Id = !string.IsNullOrEmpty(id) ? id : Guid.NewGuid().ToString("N")[..12],
+                            BattleTag = battleTag,
+                            CustomerToken = customerToken,
+                            BnetId = bnetId,
+                            Note = note,
+                            AddedAt = addedAt
+                        });
+                        bookmarksImported++;
+                    }
+                }
+
+                if (bookmarksImported > 0)
+                {
+                    if (updatedBookmarks.Count > 50)
+                        updatedBookmarks = updatedBookmarks.OrderByDescending(b => b.AddedAt).Take(50).ToList();
+                    SaveJson(_bookmarksPath, updatedBookmarks);
+                    _bookmarks = updatedBookmarks;
+                }
+            }
+
+            var matchNotesImported = 0;
+            if (payload.MatchNotes is { Count: > 0 })
+            {
+                var updatedNotes = new Dictionary<string, DashenMatchNoteDto>(_matchNotes, StringComparer.Ordinal);
+                foreach (var (rawKey, rawNote) in payload.MatchNotes)
+                {
+                    if (rawNote == null) continue;
+                    var key = !string.IsNullOrWhiteSpace(rawKey) ? rawKey.Trim() : (rawNote.MatchId?.Trim() ?? string.Empty);
+                    if (string.IsNullOrEmpty(key) || key.Length > 128)
+                        continue;
+
+                    if (!overwriteExisting && updatedNotes.ContainsKey(key))
+                        continue;
+
+                    var noteText = SanitizeMatchNoteText(rawNote.Note);
+                    var cleanTags = SanitizeMatchNoteTags(rawNote.Tags);
+                    if (noteText.Length == 0 && cleanTags.Count == 0)
+                        continue;
+
+                    updatedNotes[key] = new DashenMatchNoteDto
+                    {
+                        MatchId = key,
+                        Note = noteText,
+                        Tags = cleanTags,
+                        UpdatedAt = rawNote.UpdatedAt == default ? DateTime.UtcNow : rawNote.UpdatedAt
+                    };
+                    matchNotesImported++;
+                }
+
+                if (matchNotesImported > 0)
+                {
+                    updatedNotes = CapMatchNotes(updatedNotes, 500);
+                    SaveJson(_matchNotesPath, updatedNotes);
+                    _matchNotes = updatedNotes;
+                }
+            }
+
+            return (videosImported, bookmarksImported, matchNotesImported);
+        }
+    }
+
+    private static bool IsVideoMetadataEmpty(VideoMetadata meta) =>
+        string.IsNullOrWhiteSpace(meta.Alias) &&
+        string.IsNullOrWhiteSpace(meta.Hero) &&
+        string.IsNullOrWhiteSpace(meta.Map) &&
+        (meta.Tags == null || meta.Tags.Count == 0) &&
+        !meta.Favorite &&
+        string.IsNullOrWhiteSpace(meta.Notes);
+
+    private static VideoMetadata CloneVideoMetadata(VideoMetadata meta) => new()
+    {
+        Alias = meta.Alias,
+        Hero = meta.Hero,
+        Map = meta.Map,
+        Tags = meta.Tags != null ? [.. meta.Tags] : new(),
+        Favorite = meta.Favorite,
+        Notes = meta.Notes
+    };
+
+    private static VideoMetadata SanitizeVideoMetadata(VideoMetadata meta) => new()
+    {
+        Alias = meta.Alias?.Trim() ?? string.Empty,
+        Hero = meta.Hero?.Trim() ?? string.Empty,
+        Map = meta.Map?.Trim() ?? string.Empty,
+        Tags = (meta.Tags ?? [])
+            .Where(t => !string.IsNullOrWhiteSpace(t))
+            .Select(t => t.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList(),
+        Favorite = meta.Favorite,
+        Notes = meta.Notes?.Trim() ?? string.Empty
+    };
 
     public int AddVideoTag(IEnumerable<string> videoIds, string tag)
     {
@@ -107,6 +293,65 @@ public sealed class MetadataStore
                 var meta = GetMetadata(id);
                 if (meta.Tags.Contains(tag, StringComparer.OrdinalIgnoreCase)) continue;
                 meta.Tags.Add(tag);
+                updated[id] = meta;
+                count++;
+            }
+            if (count == 0) return 0;
+            SaveJson(_metadataPath, updated);
+            _metadata = updated;
+            return count;
+        }
+    }
+
+    public int RemoveVideoTag(IEnumerable<string> videoIds, string tag)
+    {
+        lock (_lock)
+        {
+            var updated = new Dictionary<string, VideoMetadata>(_metadata, _metadata.Comparer);
+            var count = 0;
+            foreach (var id in videoIds.Distinct(_metadata.Comparer))
+            {
+                var meta = GetMetadata(id);
+                var removed = meta.Tags.RemoveAll(t => string.Equals(t, tag, StringComparison.OrdinalIgnoreCase));
+                if (removed == 0) continue;
+                updated[id] = meta;
+                count++;
+            }
+            if (count == 0) return 0;
+            SaveJson(_metadataPath, updated);
+            _metadata = updated;
+            return count;
+        }
+    }
+
+    public int BatchUpdateMetadata(IEnumerable<string> videoIds, bool? favorite, string? hero, string? map)
+    {
+        lock (_lock)
+        {
+            var updated = new Dictionary<string, VideoMetadata>(_metadata, _metadata.Comparer);
+            var count = 0;
+            var trimmedHero = hero?.Trim();
+            var trimmedMap = map?.Trim();
+            foreach (var id in videoIds.Distinct(_metadata.Comparer))
+            {
+                var meta = GetMetadata(id);
+                var changed = false;
+                if (favorite.HasValue && meta.Favorite != favorite.Value)
+                {
+                    meta.Favorite = favorite.Value;
+                    changed = true;
+                }
+                if (trimmedHero != null && !string.Equals(meta.Hero, trimmedHero, StringComparison.Ordinal))
+                {
+                    meta.Hero = trimmedHero;
+                    changed = true;
+                }
+                if (trimmedMap != null && !string.Equals(meta.Map, trimmedMap, StringComparison.Ordinal))
+                {
+                    meta.Map = trimmedMap;
+                    changed = true;
+                }
+                if (!changed) continue;
                 updated[id] = meta;
                 count++;
             }
@@ -173,6 +418,200 @@ public sealed class MetadataStore
             return removed > 0;
         }
     }
+
+    public List<DashenBookmarkDto> GetDashenBookmarks()
+    {
+        lock (_lock)
+        {
+            return _bookmarks
+                .OrderByDescending(b => b.AddedAt)
+                .Select(CloneDashenBookmark)
+                .ToList();
+        }
+    }
+
+    public DashenBookmarkDto UpsertDashenBookmark(DashenBookmarkDto input)
+    {
+        lock (_lock)
+        {
+            var id = input.Id?.Trim() ?? string.Empty;
+            var battleTag = input.BattleTag?.Trim() ?? string.Empty;
+            var customerToken = input.CustomerToken?.Trim() ?? string.Empty;
+            var bnetId = input.BnetId?.Trim() ?? string.Empty;
+            var note = input.Note?.Trim() ?? string.Empty;
+
+            var idx = _bookmarks.FindIndex(x =>
+                (!string.IsNullOrEmpty(id) && string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrEmpty(customerToken) && string.Equals(x.CustomerToken, customerToken, StringComparison.Ordinal)) ||
+                (!string.IsNullOrEmpty(battleTag) && string.Equals(x.BattleTag, battleTag, StringComparison.OrdinalIgnoreCase)));
+
+            DashenBookmarkDto saved;
+            if (idx >= 0)
+            {
+                var existing = _bookmarks[idx];
+                saved = new DashenBookmarkDto
+                {
+                    Id = !string.IsNullOrEmpty(existing.Id) ? existing.Id : (!string.IsNullOrEmpty(id) ? id : Guid.NewGuid().ToString("N")[..12]),
+                    BattleTag = !string.IsNullOrEmpty(battleTag) ? battleTag : existing.BattleTag,
+                    CustomerToken = !string.IsNullOrEmpty(customerToken) ? customerToken : existing.CustomerToken,
+                    BnetId = !string.IsNullOrEmpty(bnetId) ? bnetId : existing.BnetId,
+                    Note = note,
+                    AddedAt = DateTime.UtcNow
+                };
+                _bookmarks[idx] = saved;
+            }
+            else
+            {
+                saved = new DashenBookmarkDto
+                {
+                    Id = !string.IsNullOrEmpty(id) ? id : Guid.NewGuid().ToString("N")[..12],
+                    BattleTag = battleTag,
+                    CustomerToken = customerToken,
+                    BnetId = bnetId,
+                    Note = note,
+                    AddedAt = DateTime.UtcNow
+                };
+                _bookmarks.Add(saved);
+            }
+
+            if (_bookmarks.Count > 50)
+                _bookmarks = _bookmarks.OrderByDescending(b => b.AddedAt).Take(50).ToList();
+
+            SaveJson(_bookmarksPath, _bookmarks);
+            return CloneDashenBookmark(saved);
+        }
+    }
+
+    public bool DeleteDashenBookmark(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return false;
+        lock (_lock)
+        {
+            var removed = _bookmarks.RemoveAll(x => string.Equals(x.Id, id.Trim(), StringComparison.OrdinalIgnoreCase));
+            if (removed > 0)
+                SaveJson(_bookmarksPath, _bookmarks);
+            return removed > 0;
+        }
+    }
+
+    private static DashenBookmarkDto CloneDashenBookmark(DashenBookmarkDto b) => new()
+    {
+        Id = b.Id,
+        BattleTag = b.BattleTag,
+        CustomerToken = b.CustomerToken,
+        BnetId = b.BnetId,
+        Note = b.Note,
+        AddedAt = b.AddedAt
+    };
+
+    public Dictionary<string, DashenMatchNoteDto> GetMatchNotes()
+    {
+        lock (_lock)
+        {
+            var copy = new Dictionary<string, DashenMatchNoteDto>(_matchNotes.Count, StringComparer.Ordinal);
+            foreach (var (key, value) in _matchNotes)
+            {
+                copy[key] = CloneMatchNote(value);
+            }
+            return copy;
+        }
+    }
+
+    public DashenMatchNoteDto? SaveMatchNote(string matchId, string? note, IEnumerable<string>? tags)
+    {
+        var key = matchId?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(key) || key.Length > 128)
+            return null;
+
+        var cleanNote = SanitizeMatchNoteText(note);
+        var cleanTags = SanitizeMatchNoteTags(tags);
+
+        lock (_lock)
+        {
+            var updated = new Dictionary<string, DashenMatchNoteDto>(_matchNotes, StringComparer.Ordinal);
+            if (cleanNote.Length == 0 && cleanTags.Count == 0)
+            {
+                if (updated.Remove(key))
+                {
+                    SaveJson(_matchNotesPath, updated);
+                    _matchNotes = updated;
+                }
+                return null;
+            }
+
+            var saved = new DashenMatchNoteDto
+            {
+                MatchId = key,
+                Note = cleanNote,
+                Tags = cleanTags,
+                UpdatedAt = DateTime.UtcNow
+            };
+            updated[key] = saved;
+            updated = CapMatchNotes(updated, 500);
+            SaveJson(_matchNotesPath, updated);
+            _matchNotes = updated;
+            return CloneMatchNote(saved);
+        }
+    }
+
+    public bool DeleteMatchNote(string matchId)
+    {
+        var key = matchId?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(key)) return false;
+
+        lock (_lock)
+        {
+            var updated = new Dictionary<string, DashenMatchNoteDto>(_matchNotes, StringComparer.Ordinal);
+            if (!updated.Remove(key)) return false;
+            SaveJson(_matchNotesPath, updated);
+            _matchNotes = updated;
+            return true;
+        }
+    }
+
+    private static string SanitizeMatchNoteText(string? note)
+    {
+        var trimmed = note?.Trim() ?? string.Empty;
+        return trimmed.Length > 500 ? trimmed[..500] : trimmed;
+    }
+
+    private static List<string> SanitizeMatchNoteTags(IEnumerable<string>? tags)
+    {
+        if (tags == null) return new List<string>();
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in tags)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            var t = raw.Trim();
+            if (t.Length > 24) t = t[..24];
+            if (seen.Add(t))
+            {
+                result.Add(t);
+                if (result.Count >= 10) break;
+            }
+        }
+        return result;
+    }
+
+    private static Dictionary<string, DashenMatchNoteDto> CapMatchNotes(Dictionary<string, DashenMatchNoteDto> dict, int maxCount)
+    {
+        if (dict.Count <= maxCount) return dict;
+        var capped = new Dictionary<string, DashenMatchNoteDto>(maxCount, StringComparer.Ordinal);
+        foreach (var kvp in dict.OrderByDescending(x => x.Value.UpdatedAt).Take(maxCount))
+        {
+            capped[kvp.Key] = kvp.Value;
+        }
+        return capped;
+    }
+
+    private static DashenMatchNoteDto CloneMatchNote(DashenMatchNoteDto n) => new()
+    {
+        MatchId = n.MatchId,
+        Note = n.Note,
+        Tags = n.Tags != null ? [.. n.Tags] : new(),
+        UpdatedAt = n.UpdatedAt
+    };
 
     public int ImportControlMemos(IEnumerable<AccountControlMemo> items)
     {

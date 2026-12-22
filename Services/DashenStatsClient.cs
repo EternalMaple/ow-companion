@@ -68,6 +68,11 @@ public sealed class DashenStatsClient : IDisposable
     private bool _blocked403;
     private DateTime _retryAfterUtc = DateTime.MinValue;
 
+    private readonly object _encounterLock = new();
+    private Dictionary<string, DashenEncounterSummaryDto>? _encounterIndex;
+    private int _encounterFileCount;
+    private long _encounterMaxWriteTicks;
+
     public DashenStatsClient(string? customDataDir = null, HttpMessageHandler? customHandler = null)
     {
         var dataDir = customDataDir ?? Path.Combine(
@@ -130,6 +135,7 @@ public sealed class DashenStatsClient : IDisposable
                 }
             }
         }
+        InvalidateEncounterIndex();
 
         return (mem, disk);
     }
@@ -145,6 +151,7 @@ public sealed class DashenStatsClient : IDisposable
         _heroBillboardCache.Clear();
         _customerTokenCache.Clear();
         ClearRankCache();
+        InvalidateEncounterIndex();
     }
 
     public void TripBlocked403ForTest()
@@ -387,6 +394,7 @@ public sealed class DashenStatsClient : IDisposable
         {
             var clonedMem = CloneMatchDetail(memCached.Value, fromCache: true);
             ApplyCachedRanksToMatchDetail(clonedMem);
+            ApplyEncountersToMatchDetail(clonedMem, cred.RoleId);
             return clonedMem;
         }
 
@@ -406,7 +414,9 @@ public sealed class DashenStatsClient : IDisposable
                 HarvestMatchDetailRanks(parsedCached);
                 ApplyCachedRanksToMatchDetail(parsedCached);
                 _matchDetailCache[memKey] = (DateTime.UtcNow.Add(MemoryCacheTtl), parsedCached);
-                return CloneMatchDetail(parsedCached, fromCache: true);
+                var clonedDisk = CloneMatchDetail(parsedCached, fromCache: true);
+                ApplyEncountersToMatchDetail(clonedDisk, cred.RoleId);
+                return clonedDisk;
             }
             catch
             {
@@ -451,7 +461,9 @@ public sealed class DashenStatsClient : IDisposable
             try { File.Delete(tmp); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
-        return parsed;
+        var freshResult = CloneMatchDetail(parsed, fromCache: false);
+        ApplyEncountersToMatchDetail(freshResult, cred.RoleId);
+        return freshResult;
     }
 
     private void HarvestSelfCustomerToken(string roleId, DashenMatchDetailResponse detail, bool allowIsSelfFlag)
@@ -1090,6 +1102,7 @@ public sealed class DashenStatsClient : IDisposable
                 overview.CustomerToken = cardTok;
             overview.IconUrl = GetStr(c, "iconUrl", "avatar", "portrait", "headUrl", "icon", "playerIcon", "avatarUrl") ?? string.Empty;
             overview.Title = GetStr(c, "title", "namecard", "playerTitle", "titleName", "titleText") ?? string.Empty;
+            overview.TitleIconUrl = GetStr(c, "titleIcon", "titleIconUrl") ?? string.Empty;
             overview.Level = GetStr(c, "level", "endorsementLevel", "rankLevel", "battlePassLevel", "gameLevel") ?? string.Empty;
             overview.EndorsementLevel = overview.Level;
             overview.GameTimeText = FormatGameTime(c);
@@ -1427,6 +1440,21 @@ public sealed class DashenStatsClient : IDisposable
             _ => string.Empty
         };
 
+        var frequentHeroNames = new List<string>();
+        if (TryGetArray(item, out var fhArr, "frequentHeroIds"))
+        {
+            var seenFh = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var fh in fhArr.EnumerateArray())
+            {
+                var (_, hName, _) = ResolveHeroArrayItem(fh);
+                if (!string.IsNullOrWhiteSpace(hName) && seenFh.Add(hName))
+                {
+                    frequentHeroNames.Add(hName);
+                    if (frequentHeroNames.Count >= 5) break;
+                }
+            }
+        }
+
         target.Add(new DashenRoleRankDto
         {
             RoleKey = roleKey,
@@ -1442,69 +1470,75 @@ public sealed class DashenStatsClient : IDisposable
             WinRate = rate,
             Kda = kda,
             MaxWinStreak = GetInt(item, "maxWinningStreak", "maxWinStreak", "winStreak", "longestWinStreak"),
-            CoreCount = GetInt(item, "coreCount", "mvpCount", "bestCount", "mvpSum")
+            CoreCount = GetInt(item, "coreCount", "mvpCount", "bestCount", "mvpSum"),
+            AveKill = Math.Round(GetDouble(item, "aveKill", "kill"), 1),
+            AveDeath = Math.Round(GetDouble(item, "aveDeath", "death"), 1),
+            AveHeroDamage = Math.Round(GetDouble(item, "aveHeroDamage", "aveDamage"), 0),
+            AveFinalHit = Math.Round(GetDouble(item, "aveFinalHit", "finalHit"), 1),
+            FrequentHeroNames = frequentHeroNames
         });
+    }
+
+    private static DashenSeasonSummaryDto ParseSeasonSummary(JsonElement summaryEl, string queueSource)
+    {
+        var sMatchSum = GetInt(summaryEl, "matchSum", "matchCount", "games");
+        var sWinSum = GetInt(summaryEl, "matchWinSum", "winSum", "winCount", "wins");
+        var sLossSum = GetInt(summaryEl, "matchLossSum", "loseSum", "lossCount", "losses");
+        if (sMatchSum == 0 && sWinSum + sLossSum > 0) sMatchSum = sWinSum + sLossSum;
+
+        TryGetRateDouble(summaryEl, new[] { "winRate", "winRatio", "winningRate" }, out var sRawRate, out var sHadPercent);
+        var sRate = NormalizePercentRate(sRawRate, sWinSum, sMatchSum, sHadPercent);
+
+        var summary = new DashenSeasonSummaryDto
+        {
+            QueueSource = queueSource,
+            MatchSum = sMatchSum,
+            WinSum = sWinSum,
+            LossSum = sLossSum,
+            WinRate = sRate,
+            AveKill = Math.Round(GetDouble(summaryEl, "aveKill", "kill"), 2),
+            AveAssist = Math.Round(GetDouble(summaryEl, "aveAssist", "assist"), 2),
+            AveDeath = Math.Round(GetDouble(summaryEl, "aveDeath", "death"), 2),
+            AveHeroDamage = Math.Round(GetDouble(summaryEl, "aveHeroDamage", "aveDamage", "damage"), 1),
+            AveCure = Math.Round(GetDouble(summaryEl, "aveCure", "aveHealing", "cure"), 1),
+            AveResistDamage = Math.Round(GetDouble(summaryEl, "aveResistDamage", "resistDamage"), 1),
+            AveFinalHit = Math.Round(GetDouble(summaryEl, "aveFinalHit", "finalHit"), 2)
+        };
+
+        if (TryGetProp(summaryEl, "serverMapCountData", out var srv) && srv.ValueKind == JsonValueKind.Object)
+        {
+            summary.ServerKill = Math.Round(GetDouble(srv, "kill", "aveKill"), 2);
+            summary.ServerDeath = Math.Round(GetDouble(srv, "death", "aveDeath"), 2);
+            summary.ServerDamage = Math.Round(GetDouble(srv, "damage", "heroDamage", "aveDamage"), 1);
+            summary.ServerCure = Math.Round(GetDouble(srv, "cure", "healing", "aveCure"), 1);
+            summary.ServerResistDamage = Math.Round(GetDouble(srv, "resistDamage", "aveResistDamage"), 1);
+            summary.MaxKill = GetInt(srv, "maxKill");
+            summary.MaxDamage = GetLong(srv, "maxDamage", "maxHeroDamage");
+            summary.MaxCure = GetLong(srv, "maxCure", "maxHealing");
+            summary.MaxResistDamage = GetLong(srv, "maxResistDamage");
+        }
+
+        return summary;
     }
 
     private static void ParseOverviewEnrichments(JsonElement countEl, DashenPlayerOverview overview)
     {
         if (countEl.ValueKind != JsonValueKind.Object) return;
 
-        // 1. Summary (presetsSummaryData preferred, fallback openSummaryData)
-        JsonElement summaryEl = default;
-        string? queueSource = null;
+        // 1. QueueSummaries (preset, open, v6) & backward-compatible Summary
         if (TryGetProp(countEl, "presetsSummaryData", out var psd) && psd.ValueKind == JsonValueKind.Object)
-        {
-            summaryEl = psd;
-            queueSource = "preset";
-        }
-        else if (TryGetProp(countEl, "openSummaryData", out var osd) && osd.ValueKind == JsonValueKind.Object)
-        {
-            summaryEl = osd;
-            queueSource = "open";
-        }
+            overview.QueueSummaries["preset"] = ParseSeasonSummary(psd, "preset");
+        if (TryGetProp(countEl, "openSummaryData", out var osd) && osd.ValueKind == JsonValueKind.Object)
+            overview.QueueSummaries["open"] = ParseSeasonSummary(osd, "open");
+        if (TryGetProp(countEl, "v6SummaryData", out var v6d) && v6d.ValueKind == JsonValueKind.Object)
+            overview.QueueSummaries["v6"] = ParseSeasonSummary(v6d, "v6");
 
-        if (queueSource != null)
-        {
-            var sMatchSum = GetInt(summaryEl, "matchSum", "matchCount", "games");
-            var sWinSum = GetInt(summaryEl, "matchWinSum", "winSum", "winCount", "wins");
-            var sLossSum = GetInt(summaryEl, "matchLossSum", "loseSum", "lossCount", "losses");
-            if (sMatchSum == 0 && sWinSum + sLossSum > 0) sMatchSum = sWinSum + sLossSum;
-
-            TryGetRateDouble(summaryEl, new[] { "winRate", "winRatio", "winningRate" }, out var sRawRate, out var sHadPercent);
-            var sRate = NormalizePercentRate(sRawRate, sWinSum, sMatchSum, sHadPercent);
-
-            var summary = new DashenSeasonSummaryDto
-            {
-                QueueSource = queueSource,
-                MatchSum = sMatchSum,
-                WinSum = sWinSum,
-                LossSum = sLossSum,
-                WinRate = sRate,
-                AveKill = Math.Round(GetDouble(summaryEl, "aveKill", "kill"), 2),
-                AveAssist = Math.Round(GetDouble(summaryEl, "aveAssist", "assist"), 2),
-                AveDeath = Math.Round(GetDouble(summaryEl, "aveDeath", "death"), 2),
-                AveHeroDamage = Math.Round(GetDouble(summaryEl, "aveHeroDamage", "aveDamage", "damage"), 1),
-                AveCure = Math.Round(GetDouble(summaryEl, "aveCure", "aveHealing", "cure"), 1),
-                AveResistDamage = Math.Round(GetDouble(summaryEl, "aveResistDamage", "resistDamage"), 1),
-                AveFinalHit = Math.Round(GetDouble(summaryEl, "aveFinalHit", "finalHit"), 2)
-            };
-
-            if (TryGetProp(summaryEl, "serverMapCountData", out var srv) && srv.ValueKind == JsonValueKind.Object)
-            {
-                summary.ServerKill = Math.Round(GetDouble(srv, "kill", "aveKill"), 2);
-                summary.ServerDeath = Math.Round(GetDouble(srv, "death", "aveDeath"), 2);
-                summary.ServerDamage = Math.Round(GetDouble(srv, "damage", "heroDamage", "aveDamage"), 1);
-                summary.ServerCure = Math.Round(GetDouble(srv, "cure", "healing", "aveCure"), 1);
-                summary.ServerResistDamage = Math.Round(GetDouble(srv, "resistDamage", "aveResistDamage"), 1);
-                summary.MaxKill = GetInt(srv, "maxKill");
-                summary.MaxDamage = GetLong(srv, "maxDamage", "maxHeroDamage");
-                summary.MaxCure = GetLong(srv, "maxCure", "maxHealing");
-                summary.MaxResistDamage = GetLong(srv, "maxResistDamage");
-            }
-
-            overview.Summary = summary;
-        }
+        if (overview.QueueSummaries.TryGetValue("preset", out var presetSum))
+            overview.Summary = presetSum;
+        else if (overview.QueueSummaries.TryGetValue("open", out var openSum))
+            overview.Summary = openSum;
+        else if (overview.QueueSummaries.TryGetValue("v6", out var v6Sum))
+            overview.Summary = v6Sum;
 
         // 2. RecentForm (recentMatchCount)
         if (TryGetProp(countEl, "recentMatchCount", out var rmc) && rmc.ValueKind == JsonValueKind.Object)
@@ -1561,9 +1595,14 @@ public sealed class DashenStatsClient : IDisposable
             }
         }
 
-        // 5. SocialStats (gameAction)
+        // 5. SocialStats & structured honor fields (gameAction)
         if (TryGetProp(countEl, "gameAction", out var ga) && ga.ValueKind == JsonValueKind.Object)
         {
+            overview.HonorReceived = GetInt(ga, "getHonorsCnt", "honorReceived");
+            overview.HonorSent = GetInt(ga, "sendHonorsCnt", "honorSent");
+            overview.ReportedCount = GetInt(ga, "reportedCnt", "reportedCount");
+            overview.HonorComment = (GetStr(ga, "comment", "honorComment") ?? string.Empty).Trim();
+
             foreach (var prop in ga.EnumerateObject())
             {
                 if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetInt32(out var numVal))
@@ -1682,27 +1721,37 @@ public sealed class DashenStatsClient : IDisposable
         var kills = GetInt(item, "kills", "kill", "eliminations", "elim", "k");
         var assists = GetInt(item, "assists", "assist", "a");
         var deaths = GetInt(item, "deaths", "death", "d");
+        var finalHits = GetInt(item, "finalHits", "finalHit", "final_hit");
         var heroDamage = GetLong(item, "heroDamage", "hero_damage", "damage", "dmg", "allDamage", "totalDamage", "outputDamage");
         var healing = GetLong(item, "cure", "healing", "heal", "heals", "totalHealing", "heroCure");
         var resistDamage = GetLong(item, "resistDamage", "resist_damage", "damageBlocked", "blockDamage", "shieldDamage", "mitigatedDamage");
 
-        double aveK = 0, aveA = 0, aveD = 0, aveDmg = 0, aveCure = 0, aveRes = 0;
+        double aveK = 0, aveA = 0, aveD = 0, aveFinalHit = 0, aveDmg = 0, aveCure = 0, aveRes = 0;
+        double weaponAcc = 0, critAcc = 0;
         if (TryGetProp(item, "statAveCount", out var sac) && sac.ValueKind == JsonValueKind.Object)
         {
             aveK = GetDouble(sac, "603482350067646495", "kill", "aveKill", "kills");
             aveA = GetDouble(sac, "603482350067648392", "assist", "aveAssist", "assists");
             aveD = GetDouble(sac, "603482350067646506", "death", "aveDeath", "deaths");
+            aveFinalHit = GetDouble(sac, "603482350067646507", "finalHit", "aveFinalHit", "finalHits");
             aveDmg = GetDouble(sac, "603482350067647671", "heroDamage", "aveHeroDamage", "aveDamage", "damage");
             aveCure = GetDouble(sac, "603482350067646913", "cure", "aveCure", "healing", "aveHealing");
             aveRes = GetDouble(sac, "603482350067648397", "resistDamage", "aveResistDamage", "damageBlocked");
+            weaponAcc = NormalizeRatioPercent(GetDouble(sac, "603482350067646511", "weaponAccuracy"));
+            critAcc = NormalizeRatioPercent(GetDouble(sac, "603482350067647458", "critAccuracy"));
         }
+        if (weaponAcc <= 0)
+            weaponAcc = NormalizeRatioPercent(GetDouble(item, "603482350067646511", "weaponAccuracy"));
+        if (critAcc <= 0)
+            critAcc = NormalizeRatioPercent(GetDouble(item, "603482350067647458", "critAccuracy"));
 
-        double p10K = 0, p10A = 0, p10D = 0, p10Dmg = 0, p10Cure = 0, p10Res = 0;
+        double p10K = 0, p10A = 0, p10D = 0, p10FinalHit = 0, p10Dmg = 0, p10Cure = 0, p10Res = 0;
         if ((TryGetProp(item, "statPerTenMinCount", out var spt) || TryGetProp(item, "statPer10Count", out spt)) && spt.ValueKind == JsonValueKind.Object)
         {
             p10K = GetDouble(spt, "603482350067646495", "kill", "aveKill", "kills", "killPer10", "perTenMinKill");
             p10A = GetDouble(spt, "603482350067648392", "assist", "aveAssist", "assists", "assistPer10", "perTenMinAssist");
             p10D = GetDouble(spt, "603482350067646506", "death", "aveDeath", "deaths", "deathPer10", "perTenMinDeath");
+            p10FinalHit = GetDouble(spt, "603482350067646507", "finalHit", "aveFinalHit", "finalHits", "finalHitPer10", "perTenMinFinalHit");
             p10Dmg = GetDouble(spt, "603482350067647671", "heroDamage", "aveHeroDamage", "aveDamage", "damage", "damagePer10", "perTenMinHeroDamage");
             p10Cure = GetDouble(spt, "603482350067646913", "cure", "aveCure", "healing", "aveHealing", "curePer10", "perTenMinCure");
             p10Res = GetDouble(spt, "603482350067648397", "resistDamage", "aveResistDamage", "damageBlocked", "resistDamagePer10", "perTenMinResistDamage");
@@ -1723,6 +1772,11 @@ public sealed class DashenStatsClient : IDisposable
         {
             if (aveD > 0 && games > 0) deaths = (int)Math.Round(aveD * games, MidpointRounding.AwayFromZero);
             else if (p10D > 0 && playTimeSec > 0) deaths = (int)Math.Round(p10D * playTimeSec / 600.0, MidpointRounding.AwayFromZero);
+        }
+        if (finalHits == 0)
+        {
+            if (aveFinalHit > 0 && games > 0) finalHits = (int)Math.Round(aveFinalHit * games, MidpointRounding.AwayFromZero);
+            else if (p10FinalHit > 0 && playTimeSec > 0) finalHits = (int)Math.Round(p10FinalHit * playTimeSec / 600.0, MidpointRounding.AwayFromZero);
         }
         if (heroDamage == 0)
         {
@@ -1746,6 +1800,7 @@ public sealed class DashenStatsClient : IDisposable
             if (aveK == 0 && kills > 0) aveK = Math.Round((double)kills / games, 2);
             if (aveA == 0 && assists > 0) aveA = Math.Round((double)assists / games, 2);
             if (aveD == 0 && deaths > 0) aveD = Math.Round((double)deaths / games, 2);
+            if (aveFinalHit == 0 && finalHits > 0) aveFinalHit = Math.Round((double)finalHits / games, 2);
             if (aveDmg == 0 && heroDamage > 0) aveDmg = Math.Round((double)heroDamage / games, 1);
             if (aveCure == 0 && healing > 0) aveCure = Math.Round((double)healing / games, 1);
             if (aveRes == 0 && resistDamage > 0) aveRes = Math.Round((double)resistDamage / games, 1);
@@ -1756,6 +1811,7 @@ public sealed class DashenStatsClient : IDisposable
             if (p10K == 0 && kills > 0) p10K = Math.Round(kills * factor, 2);
             if (p10A == 0 && assists > 0) p10A = Math.Round(assists * factor, 2);
             if (p10D == 0 && deaths > 0) p10D = Math.Round(deaths * factor, 2);
+            if (p10FinalHit == 0 && finalHits > 0) p10FinalHit = Math.Round(finalHits * factor, 2);
             if (p10Dmg == 0 && heroDamage > 0) p10Dmg = Math.Round(heroDamage * factor, 1);
             if (p10Cure == 0 && healing > 0) p10Cure = Math.Round(healing * factor, 1);
             if (p10Res == 0 && resistDamage > 0) p10Res = Math.Round(resistDamage * factor, 1);
@@ -1776,21 +1832,26 @@ public sealed class DashenStatsClient : IDisposable
             Kills = kills,
             Assists = assists,
             Deaths = deaths,
+            FinalHits = finalHits,
             HeroDamage = heroDamage,
             Healing = healing,
             ResistDamage = resistDamage,
             AveKills = Math.Round(aveK, 2),
             AveAssists = Math.Round(aveA, 2),
             AveDeaths = Math.Round(aveD, 2),
+            AveFinalHits = Math.Round(aveFinalHit, 2),
             AveHeroDamage = Math.Round(aveDmg, 1),
             AveHealing = Math.Round(aveCure, 1),
             AveResistDamage = Math.Round(aveRes, 1),
             Per10Kills = Math.Round(p10K, 2),
             Per10Assists = Math.Round(p10A, 2),
             Per10Deaths = Math.Round(p10D, 2),
+            Per10FinalHits = Math.Round(p10FinalHit, 2),
             Per10HeroDamage = Math.Round(p10Dmg, 1),
             Per10Healing = Math.Round(p10Cure, 1),
-            Per10ResistDamage = Math.Round(p10Res, 1)
+            Per10ResistDamage = Math.Round(p10Res, 1),
+            WeaponAccuracy = weaponAcc,
+            CritAccuracy = critAcc
         });
     }
 
@@ -1993,6 +2054,19 @@ public sealed class DashenStatsClient : IDisposable
             }
         }
 
+        var endorsedCount = 0;
+        if (TryGetArray(row, out var endArr, "endorserBnetIds", "endorsers"))
+        {
+            foreach (var endItem in endArr.EnumerateArray())
+            {
+                var endStr = (endItem.ValueKind == JsonValueKind.String ? endItem.GetString() : endItem.ToString())?.Trim();
+                if (!string.IsNullOrWhiteSpace(endStr))
+                    endorsedCount++;
+            }
+        }
+        if (endorsedCount == 0)
+            endorsedCount = GetInt(row, "endorsedCount", "endorseCount");
+
         return new DashenMatchPlayerDto
         {
             BattleTag = GetStr(row, "name", "playerName", "battleTag", "bnetTag", "nickName", "bnetName") ?? string.Empty,
@@ -2020,7 +2094,8 @@ public sealed class DashenStatsClient : IDisposable
             CureMax = GetBool(row, "cureMax", "healingMax") ?? false,
             ResistDamageMax = GetBool(row, "resistDamageMax", "blockMax") ?? false,
             Perks = perks,
-            FriendBnetIds = friendBnetIds
+            FriendBnetIds = friendBnetIds,
+            EndorsedCount = endorsedCount
         };
     }
 
@@ -2046,12 +2121,25 @@ public sealed class DashenStatsClient : IDisposable
             var useTimeSec = GetInt(item, "userTimeSec", "useTimeSec", "useTime", "gameTime");
             TryGetRateDouble(item, new[] { "useTimeRate", "rate", "ratio" }, out var rawRate, out var hadPercent);
             var rate = NormalizePercentRate(rawRate, 0, 0, hadPercent);
-            target.Add(new DashenHeroSwapDto
+            var swap = new DashenHeroSwapDto
             {
                 HeroName = hName,
                 UseTimeSec = useTimeSec,
                 UseTimeRate = rate
-            });
+            };
+            if (TryGetProp(item, "statMap", out var sm) && sm.ValueKind == JsonValueKind.Object)
+            {
+                swap.Kills = GetInt(sm, "603482350067646495");
+                swap.Assists = GetInt(sm, "603482350067648392");
+                swap.Deaths = GetInt(sm, "603482350067646506");
+                swap.FinalHits = GetInt(sm, "603482350067646507");
+                swap.HeroDamage = GetInt(sm, "603482350067647671");
+                swap.Healing = GetInt(sm, "603482350067646913");
+                swap.ResistDamage = GetInt(sm, "603482350067648397");
+                swap.WeaponAccuracy = NormalizeRatioPercent(GetDouble(sm, "603482350067646511", "weaponAccuracy"));
+                swap.CritAccuracy = NormalizeRatioPercent(GetDouble(sm, "603482350067647458", "critAccuracy"));
+            }
+            target.Add(swap);
         }
     }
 
@@ -3391,6 +3479,13 @@ public sealed class DashenStatsClient : IDisposable
         return map;
     }
 
+    public static double NormalizeRatioPercent(double raw)
+    {
+        if (!double.IsFinite(raw) || raw <= 0) return 0;
+        if (raw <= 1.0) return Math.Round(raw * 100.0, 1);
+        return Math.Round(Math.Min(100.0, raw), 1);
+    }
+
     public static double NormalizePercentRate(double rawRate, int wins = 0, int total = 0, bool hadPercent = false)
     {
         if (!double.IsFinite(rawRate) || rawRate <= 0)
@@ -3471,9 +3566,14 @@ public sealed class DashenStatsClient : IDisposable
         CustomerToken = src.CustomerToken,
         IconUrl = src.IconUrl,
         Title = src.Title,
+        TitleIconUrl = src.TitleIconUrl,
         Level = src.Level,
         EndorsementLevel = src.EndorsementLevel,
         GameTimeText = src.GameTimeText,
+        HonorReceived = src.HonorReceived,
+        HonorSent = src.HonorSent,
+        ReportedCount = src.ReportedCount,
+        HonorComment = src.HonorComment,
         Season = src.Season,
         RankFallbackSeason = src.RankFallbackSeason,
         GameMode = src.GameMode,
@@ -3481,6 +3581,7 @@ public sealed class DashenStatsClient : IDisposable
         FromCache = fromCache,
         Notice = src.Notice,
         Summary = src.Summary,
+        QueueSummaries = new Dictionary<string, DashenSeasonSummaryDto>(src.QueueSummaries, StringComparer.Ordinal),
         RecentForm = src.RecentForm,
         FrequentHeroes = src.FrequentHeroes,
         ProvinceRanks = src.ProvinceRanks,
@@ -3539,7 +3640,10 @@ public sealed class DashenStatsClient : IDisposable
         ResistDamageMax = p.ResistDamageMax,
         Perks = p.Perks,
         FriendBnetIds = p.FriendBnetIds,
-        PartyGroup = p.PartyGroup
+        PartyGroup = p.PartyGroup,
+        EndorsedCount = p.EndorsedCount,
+        EncounterCount = p.EncounterCount,
+        EncounterSummaryText = p.EncounterSummaryText
     };
 
     private static JsonElement? UnwrapPayload(JsonElement? root)
@@ -4320,12 +4424,764 @@ public sealed class DashenStatsClient : IDisposable
         return string.Empty;
     }
 
+    private void InvalidateEncounterIndex()
+    {
+        lock (_encounterLock)
+        {
+            _encounterIndex = null;
+            _encounterFileCount = 0;
+            _encounterMaxWriteTicks = 0;
+        }
+    }
+
+    public Dictionary<string, DashenEncounterSummaryDto> QueryEncountersByBnetIds(
+        IEnumerable<string> bnetIds,
+        string? excludeSelfRoleId = null)
+    {
+        var result = new Dictionary<string, DashenEncounterSummaryDto>(StringComparer.OrdinalIgnoreCase);
+        var index = GetOrBuildEncounterIndex();
+        var selfId = excludeSelfRoleId?.Trim();
+
+        foreach (var rawId in bnetIds)
+        {
+            var id = rawId?.Trim();
+            if (string.IsNullOrWhiteSpace(id)) continue;
+            if (!string.IsNullOrEmpty(selfId) && string.Equals(id, selfId, StringComparison.OrdinalIgnoreCase)) continue;
+            if (index.TryGetValue(id, out var enc))
+                result[id] = CloneEncounterSummary(enc);
+        }
+
+        return result;
+    }
+
+    public List<DashenEncounterSummaryDto> GetTopEncounters(
+        string? excludeSelfRoleId = null,
+        int minMatches = 2,
+        int limit = 30)
+    {
+        var index = GetOrBuildEncounterIndex();
+        var selfId = excludeSelfRoleId?.Trim();
+        var min = Math.Max(1, minMatches);
+        var cap = Math.Clamp(limit, 1, 200);
+
+        return index.Values
+            .Where(e => e.TotalMatches >= min)
+            .Where(e => string.IsNullOrEmpty(selfId) || !string.Equals(e.BnetId, selfId, StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(e => e.TotalMatches)
+            .ThenByDescending(e => e.LastSeenTs)
+            .Take(cap)
+            .Select(CloneEncounterSummary)
+            .ToList();
+    }
+
+    private void ApplyEncountersToMatchDetail(DashenMatchDetailResponse detail, string? selfRoleId)
+    {
+        var index = GetOrBuildEncounterIndex();
+        if (index.Count == 0) return;
+
+        var selfId = selfRoleId?.Trim();
+        foreach (var p in detail.Allies.Concat(detail.Enemies))
+        {
+            if (p.IsSelf) continue;
+            var bid = p.BnetId?.Trim();
+            if (string.IsNullOrWhiteSpace(bid)) continue;
+            if (!string.IsNullOrEmpty(selfId) && string.Equals(bid, selfId, StringComparison.OrdinalIgnoreCase)) continue;
+
+            if (!index.TryGetValue(bid, out var enc) || enc.TotalMatches < 2) continue;
+
+            p.EncounterCount = enc.TotalMatches;
+            var parts = new List<string>(2);
+            if (enc.AllyGames > 0)
+                parts.Add($"同队 {enc.AllyWins}胜{enc.AllyLosses}负");
+            if (enc.EnemyGames > 0)
+                parts.Add($"对面 {enc.EnemyWins}胜{enc.EnemyLosses}负");
+            p.EncounterSummaryText = string.Join(" · ", parts);
+        }
+    }
+
+    private Dictionary<string, DashenEncounterSummaryDto> GetOrBuildEncounterIndex()
+    {
+        lock (_encounterLock)
+        {
+            if (!Directory.Exists(_matchCacheDir))
+                return new Dictionary<string, DashenEncounterSummaryDto>(StringComparer.OrdinalIgnoreCase);
+
+            var files = new DirectoryInfo(_matchCacheDir).EnumerateFiles("v2_*.json").ToList();
+            var count = files.Count;
+            var maxTicks = count > 0 ? files.Max(f => f.LastWriteTimeUtc.Ticks) : 0L;
+
+            if (_encounterIndex != null && _encounterFileCount == count && _encounterMaxWriteTicks == maxTicks)
+                return _encounterIndex;
+
+            var index = new Dictionary<string, DashenEncounterSummaryDto>(StringComparer.OrdinalIgnoreCase);
+            var seenMatches = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var fi in files)
+            {
+                try
+                {
+                    var json = File.ReadAllText(fi.FullName);
+                    using var doc = JsonDocument.Parse(json);
+                    using var extracted = ExtractMatchDetailRoot(doc.RootElement);
+                    if (extracted == null) continue;
+                    var obj = extracted.RootElement;
+                    if (obj.ValueKind != JsonValueKind.Object) continue;
+
+                    var matchId = (GetStr(obj, "matchId", "id", "gameId", "recordId") ?? string.Empty).Trim();
+                    var beginTs = NormalizeTimestamp(GetLong(obj, "beginTs", "startTime", "beginTime", "timestamp", "createTime", "ts"));
+                    var mapGuid = (GetStr(obj, "mapGuid", "map_guid", "mapId", "map_id", "mapName") ?? string.Empty).Trim();
+                    var teamScore = GetInt(obj, "teamScore", "myScore", "ourScore", "allyScore", "selfScore", "score1");
+                    var opponentScore = GetInt(obj, "opponentScore", "enemyScore", "rivalScore", "otherScore", "score2");
+
+                    string logicalKey;
+                    if (!string.IsNullOrWhiteSpace(matchId))
+                    {
+                        logicalKey = "id:" + matchId;
+                    }
+                    else if (beginTs > 0 || !string.IsNullOrWhiteSpace(mapGuid))
+                    {
+                        logicalKey = $"sig:{beginTs}|{mapGuid}|{teamScore}|{opponentScore}";
+                    }
+                    else
+                    {
+                        logicalKey = "file:" + fi.Name;
+                    }
+
+                    if (!seenMatches.Add(logicalKey))
+                        continue;
+
+                    var (resCode, _) = NormalizeResult(obj);
+                    var isWin = resCode == "win";
+                    var isLoss = resCode == "loss";
+                    var mapName = ResolveMapName(obj);
+
+                    var allies = new List<JsonElement>();
+                    var enemies = new List<JsonElement>();
+                    if (TryGetArray(obj, out var aArr, "teammateList", "allies", "allyTeam", "ourTeam", "team1", "allyPlayers"))
+                        allies.AddRange(aArr.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.Object));
+                    if (TryGetArray(obj, out var eArr, "enemyList", "enemies", "enemyTeam", "rivalTeam", "team2", "enemyPlayers"))
+                        enemies.AddRange(eArr.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.Object));
+
+                    if (allies.Count == 0 && enemies.Count == 0 && TryGetArray(obj, out var rounds, "roundCountList", "rounds"))
+                    {
+                        foreach (var round in rounds.EnumerateArray())
+                        {
+                            if (round.ValueKind != JsonValueKind.Object) continue;
+                            if (TryGetArray(round, out var ra, "teammateList", "allies", "allyTeam", "ourTeam", "team1", "allyPlayers"))
+                                allies.AddRange(ra.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.Object));
+                            if (TryGetArray(round, out var re, "enemyList", "enemies", "enemyTeam", "rivalTeam", "team2", "enemyPlayers"))
+                                enemies.AddRange(re.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.Object));
+                            if (allies.Count > 0 || enemies.Count > 0) break;
+                        }
+                    }
+
+                    var seenInMatch = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                    void RecordSide(List<JsonElement> players, bool isAlly)
+                    {
+                        foreach (var pEl in players)
+                        {
+                            var bnetId = (GetStr(pEl, "bnetId", "battleNetId", "bnet_id", "accountId", "uid") ?? string.Empty).Trim();
+                            if (string.IsNullOrWhiteSpace(bnetId) || !seenInMatch.Add(bnetId)) continue;
+
+                            var btag = (GetStr(pEl, "name", "playerName", "battleTag", "bnetTag", "nickName", "bnetName") ?? string.Empty).Trim();
+                            var ctok = (GetStr(pEl, "customerToken", "customer_token", "token", "userToken") ?? string.Empty).Trim();
+
+                            if (!index.TryGetValue(bnetId, out var entry))
+                            {
+                                entry = new DashenEncounterSummaryDto
+                                {
+                                    BnetId = bnetId,
+                                    BattleTag = btag,
+                                    CustomerToken = ctok,
+                                    LastSeenTs = beginTs,
+                                    LastMapName = mapName
+                                };
+                                index[bnetId] = entry;
+                            }
+
+                            entry.TotalMatches++;
+                            if (isAlly)
+                            {
+                                entry.AllyGames++;
+                                if (isWin) entry.AllyWins++;
+                                else if (isLoss) entry.AllyLosses++;
+                            }
+                            else
+                            {
+                                entry.EnemyGames++;
+                                if (isWin) entry.EnemyWins++;
+                                else if (isLoss) entry.EnemyLosses++;
+                            }
+
+                            if (beginTs >= entry.LastSeenTs)
+                            {
+                                entry.LastSeenTs = beginTs;
+                                if (!string.IsNullOrWhiteSpace(mapName)) entry.LastMapName = mapName;
+                                if (!string.IsNullOrWhiteSpace(btag)) entry.BattleTag = btag;
+                                if (!string.IsNullOrWhiteSpace(ctok)) entry.CustomerToken = ctok;
+                            }
+                            else
+                            {
+                                if (string.IsNullOrWhiteSpace(entry.BattleTag) && !string.IsNullOrWhiteSpace(btag)) entry.BattleTag = btag;
+                                if (string.IsNullOrWhiteSpace(entry.CustomerToken) && !string.IsNullOrWhiteSpace(ctok)) entry.CustomerToken = ctok;
+                                if (string.IsNullOrWhiteSpace(entry.LastMapName) && !string.IsNullOrWhiteSpace(mapName)) entry.LastMapName = mapName;
+                            }
+                        }
+                    }
+
+                    RecordSide(allies, isAlly: true);
+                    RecordSide(enemies, isAlly: false);
+                }
+                catch
+                {
+                    // Skip unreadable or corrupt cached match file
+                }
+            }
+
+            _encounterIndex = index;
+            _encounterFileCount = count;
+            _encounterMaxWriteTicks = maxTicks;
+            return _encounterIndex;
+        }
+    }
+
+    private static DashenEncounterSummaryDto CloneEncounterSummary(DashenEncounterSummaryDto s) => new()
+    {
+        BnetId = s.BnetId,
+        BattleTag = s.BattleTag,
+        CustomerToken = s.CustomerToken,
+        TotalMatches = s.TotalMatches,
+        AllyGames = s.AllyGames,
+        AllyWins = s.AllyWins,
+        AllyLosses = s.AllyLosses,
+        EnemyGames = s.EnemyGames,
+        EnemyWins = s.EnemyWins,
+        EnemyLosses = s.EnemyLosses,
+        LastSeenTs = s.LastSeenTs,
+        LastMapName = s.LastMapName
+    };
+
     private static string SanitizeFilePart(string input)
     {
         var sb = new StringBuilder(input.Length);
         foreach (var ch in input)
             sb.Append(char.IsLetterOrDigit(ch) || ch == '-' || ch == '_' ? ch : '_');
         return sb.Length > 0 ? sb.ToString() : "unknown";
+    }
+
+    private sealed class LocalGroupAccumulator
+    {
+        public string Key { get; init; } = string.Empty;
+        public string Label { get; init; } = string.Empty;
+        public string SubLabel { get; set; } = string.Empty;
+        public int Games { get; set; }
+        public int Wins { get; set; }
+        public int Losses { get; set; }
+        public int Draws { get; set; }
+        public double TotalKills { get; set; }
+        public double TotalDeaths { get; set; }
+        public double TotalDamage { get; set; }
+        public double TotalHealing { get; set; }
+
+        public void Add(string outcome, DashenMatchPlayerDto row)
+        {
+            Games++;
+            if (outcome == "win") Wins++;
+            else if (outcome == "loss") Losses++;
+            else if (outcome == "draw") Draws++;
+            TotalKills += row.Kills;
+            TotalDeaths += row.Deaths;
+            TotalDamage += row.HeroDamage;
+            TotalHealing += row.Healing;
+        }
+
+        public DashenLocalGroupStatDto ToDto()
+        {
+            var decided = Wins + Losses;
+            static double SafeAvg(double sum, int count, int decimals)
+            {
+                if (count <= 0) return 0;
+                var val = sum / count;
+                return double.IsFinite(val) ? Math.Round(val, decimals) : 0;
+            }
+            var wr = decided > 0 ? Wins * 100.0 / decided : 0;
+            return new DashenLocalGroupStatDto
+            {
+                Key = Key,
+                Label = Label,
+                SubLabel = SubLabel,
+                Games = Games,
+                Wins = Wins,
+                Losses = Losses,
+                Draws = Draws,
+                WinRate = double.IsFinite(wr) ? Math.Round(wr, 1) : 0,
+                AvgKills = SafeAvg(TotalKills, Games, 1),
+                AvgDeaths = SafeAvg(TotalDeaths, Games, 1),
+                AvgDamage = SafeAvg(TotalDamage, Games, 0),
+                AvgHealing = SafeAvg(TotalHealing, Games, 0)
+            };
+        }
+    }
+
+    public DashenLocalAnalyticsResponse ComputeLocalAnalytics(
+        string? selfRoleId,
+        string? selfBattleTag,
+        string? customCacheDir = null)
+    {
+        var result = new DashenLocalAnalyticsResponse();
+        var cacheDir = string.IsNullOrWhiteSpace(customCacheDir) ? _matchCacheDir : customCacheDir;
+        if (!Directory.Exists(cacheDir))
+        {
+            result.Notice = "暂无本地缓存对局，请先在战绩面板查看对局详情。";
+            return result;
+        }
+
+        var hasRoleId = !string.IsNullOrWhiteSpace(selfRoleId);
+        var hasBattleTag = !string.IsNullOrWhiteSpace(selfBattleTag);
+        var seenMatchIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        var maps = new Dictionary<string, LocalGroupAccumulator>(StringComparer.OrdinalIgnoreCase);
+        var mapHeroCounts = new Dictionary<string, Dictionary<string, (int Games, int Wins, int Losses, int Draws)>>(StringComparer.OrdinalIgnoreCase);
+        var heroes = new Dictionary<string, LocalGroupAccumulator>(StringComparer.OrdinalIgnoreCase);
+        var partySizes = new Dictionary<int, LocalGroupAccumulator>();
+        var timeBuckets = new Dictionary<string, LocalGroupAccumulator>(StringComparer.Ordinal);
+        var banStats = new Dictionary<string, DashenBanStatDto>(StringComparer.OrdinalIgnoreCase);
+        var trendPoints = new List<DashenLocalTrendPointDto>();
+        DashenLocalRecordDto? maxKills = null;
+        DashenLocalRecordDto? maxFinalHits = null;
+        DashenLocalRecordDto? maxDamage = null;
+        DashenLocalRecordDto? maxHealing = null;
+        DashenLocalRecordDto? maxResist = null;
+        DashenLocalRecordDto? maxDuration = null;
+
+        static void TryUpdateRecord(
+            ref DashenLocalRecordDto? best,
+            string key,
+            string title,
+            long value,
+            string valueText,
+            string heroName,
+            string mapName,
+            string outcome,
+            string matchId,
+            long beginTs)
+        {
+            if (value <= 0) return;
+            if (best != null && value <= best.NumericValue) return;
+            best = new DashenLocalRecordDto
+            {
+                Key = key,
+                Title = title,
+                ValueText = valueText,
+                NumericValue = value,
+                HeroName = heroName,
+                MapName = mapName,
+                Result = outcome,
+                MatchId = matchId,
+                BeginTs = beginTs
+            };
+        }
+
+        static LocalGroupAccumulator GetOrCreate(
+            Dictionary<string, LocalGroupAccumulator> dict,
+            string key,
+            string label,
+            string subLabel = "")
+        {
+            if (!dict.TryGetValue(key, out var acc))
+            {
+                acc = new LocalGroupAccumulator { Key = key, Label = label, SubLabel = subLabel };
+                dict[key] = acc;
+            }
+            else if (string.IsNullOrEmpty(acc.SubLabel) && !string.IsNullOrEmpty(subLabel))
+            {
+                acc.SubLabel = subLabel;
+            }
+            return acc;
+        }
+
+        static string PartyLabel(int size) => size switch
+        {
+            1 => "单排",
+            2 => "双排",
+            3 => "三排",
+            4 => "四排",
+            5 => "五排",
+            6 => "六排",
+            _ => $"{size}排"
+        };
+
+        bool IsSelfMatch(DashenMatchPlayerDto p)
+        {
+            if (hasRoleId && !string.IsNullOrWhiteSpace(p.BnetId) &&
+                string.Equals(p.BnetId.Trim(), selfRoleId!.Trim(), StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (hasBattleTag && !string.IsNullOrWhiteSpace(p.BattleTag) &&
+                string.Equals(p.BattleTag.Trim(), selfBattleTag!.Trim(), StringComparison.OrdinalIgnoreCase))
+                return true;
+            return false;
+        }
+
+        foreach (var fi in new DirectoryInfo(cacheDir).EnumerateFiles("v2_*.json"))
+        {
+            try
+            {
+                var json = File.ReadAllText(fi.FullName);
+                using var doc = JsonDocument.Parse(json);
+                using var extracted = ExtractMatchDetailRoot(doc.RootElement);
+                var obj = extracted != null && extracted.RootElement.ValueKind == JsonValueKind.Object
+                    ? extracted.RootElement
+                    : doc.RootElement;
+                if (obj.ValueKind != JsonValueKind.Object) continue;
+
+                var matchId = (GetStr(obj, "matchId", "id", "gameId", "recordId") ?? string.Empty).Trim();
+                if (string.IsNullOrWhiteSpace(matchId))
+                    matchId = Path.GetFileNameWithoutExtension(fi.Name);
+
+                if (!seenMatchIds.Add(matchId))
+                    continue;
+
+                var detail = ParseMatchDetail(matchId, doc.RootElement, "sport");
+                result.TotalCachedMatches++;
+
+                if (!hasRoleId && !hasBattleTag)
+                    continue;
+
+                var selfInEnemies = false;
+                var selfRow = detail.Allies.FirstOrDefault(IsSelfMatch);
+                if (selfRow == null)
+                {
+                    selfRow = detail.Enemies.FirstOrDefault(IsSelfMatch);
+                    if (selfRow != null) selfInEnemies = true;
+                }
+                if (selfRow == null)
+                    continue;
+
+                var outcome = (detail.ResultText ?? string.Empty).Trim();
+                string normalizedOutcome;
+                if (outcome.Contains('胜') || string.Equals(outcome, "win", StringComparison.OrdinalIgnoreCase))
+                    normalizedOutcome = "win";
+                else if (outcome.Contains('负') || outcome.Contains('败') || string.Equals(outcome, "loss", StringComparison.OrdinalIgnoreCase))
+                    normalizedOutcome = "loss";
+                else if (outcome.Contains('平') || string.Equals(outcome, "draw", StringComparison.OrdinalIgnoreCase))
+                    normalizedOutcome = "draw";
+                else
+                    normalizedOutcome = "unknown";
+
+                if (selfInEnemies)
+                {
+                    normalizedOutcome = normalizedOutcome switch
+                    {
+                        "win" => "loss",
+                        "loss" => "win",
+                        _ => normalizedOutcome
+                    };
+                }
+
+                result.SelfMatches++;
+                if (normalizedOutcome == "win") result.Wins++;
+                else if (normalizedOutcome == "loss") result.Losses++;
+                else if (normalizedOutcome == "draw") result.Draws++;
+
+                var recHero = selfRow.HeroName ?? string.Empty;
+                var recMap = detail.MapName ?? string.Empty;
+                TryUpdateRecord(ref maxKills, "maxKills", "单局最高消灭", selfRow.Kills, $"{selfRow.Kills} 消灭", recHero, recMap, normalizedOutcome, matchId, detail.BeginTs);
+                TryUpdateRecord(ref maxFinalHits, "maxFinalHits", "单局最高最后一击", selfRow.FinalHits, $"{selfRow.FinalHits} 最后一击", recHero, recMap, normalizedOutcome, matchId, detail.BeginTs);
+                TryUpdateRecord(ref maxDamage, "maxDamage", "单局最高英雄伤害", selfRow.HeroDamage, $"{selfRow.HeroDamage:N0}", recHero, recMap, normalizedOutcome, matchId, detail.BeginTs);
+                TryUpdateRecord(ref maxHealing, "maxHealing", "单局最高治疗量", selfRow.Healing, $"{selfRow.Healing:N0}", recHero, recMap, normalizedOutcome, matchId, detail.BeginTs);
+                TryUpdateRecord(ref maxResist, "maxResist", "单局最高伤害抵挡", selfRow.ResistDamage, $"{selfRow.ResistDamage:N0}", recHero, recMap, normalizedOutcome, matchId, detail.BeginTs);
+                if (detail.DurationSec > 0)
+                {
+                    var min = detail.DurationSec / 60;
+                    var sec = detail.DurationSec % 60;
+                    TryUpdateRecord(ref maxDuration, "maxDuration", "最长鏖战对局", detail.DurationSec, $"{min}分{sec:D2}秒", recHero, recMap, normalizedOutcome, matchId, detail.BeginTs);
+                }
+
+                trendPoints.Add(new DashenLocalTrendPointDto
+                {
+                    MatchId = matchId,
+                    BeginTs = detail.BeginTs,
+                    MapName = detail.MapName ?? string.Empty,
+                    HeroName = selfRow.HeroName ?? string.Empty,
+                    Result = normalizedOutcome,
+                    Kills = selfRow.Kills,
+                    Deaths = selfRow.Deaths,
+                    Assists = selfRow.Assists
+                });
+
+                if (!string.IsNullOrWhiteSpace(detail.MapName))
+                {
+                    GetOrCreate(maps, detail.MapName, detail.MapName).Add(normalizedOutcome, selfRow);
+                    if (!string.IsNullOrWhiteSpace(selfRow.HeroName))
+                    {
+                        if (!mapHeroCounts.TryGetValue(detail.MapName, out var heroMap))
+                        {
+                            heroMap = new Dictionary<string, (int Games, int Wins, int Losses, int Draws)>(StringComparer.OrdinalIgnoreCase);
+                            mapHeroCounts[detail.MapName] = heroMap;
+                        }
+                        heroMap.TryGetValue(selfRow.HeroName, out var counts);
+                        heroMap[selfRow.HeroName] = (
+                            counts.Games + 1,
+                            counts.Wins + (normalizedOutcome == "win" ? 1 : 0),
+                            counts.Losses + (normalizedOutcome == "loss" ? 1 : 0),
+                            counts.Draws + (normalizedOutcome == "draw" ? 1 : 0));
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(selfRow.HeroName))
+                    GetOrCreate(heroes, selfRow.HeroName, selfRow.HeroName, selfRow.RoleName).Add(normalizedOutcome, selfRow);
+
+                var sameTeam = selfInEnemies ? detail.Enemies : detail.Allies;
+                var rawParty = selfRow.PartyGroup > 0
+                    ? sameTeam.Count(p => p.PartyGroup == selfRow.PartyGroup)
+                    : 1;
+                var partySize = Math.Clamp(rawParty, 1, 6);
+                if (!partySizes.TryGetValue(partySize, out var partyAcc))
+                {
+                    partyAcc = new LocalGroupAccumulator
+                    {
+                        Key = partySize.ToString(CultureInfo.InvariantCulture),
+                        Label = PartyLabel(partySize)
+                    };
+                    partySizes[partySize] = partyAcc;
+                }
+                partyAcc.Add(normalizedOutcome, selfRow);
+
+                if (detail.BeginTs > 0)
+                {
+                    var dto = detail.BeginTs > 100_000_000_000L
+                        ? DateTimeOffset.FromUnixTimeMilliseconds(detail.BeginTs)
+                        : DateTimeOffset.FromUnixTimeSeconds(detail.BeginTs);
+                    var hour = dto.ToLocalTime().Hour;
+                    var (bucketKey, bucketLabel) = hour switch
+                    {
+                        < 6 => ("00-06", "凌晨 00-06"),
+                        < 12 => ("06-12", "上午 06-12"),
+                        < 18 => ("12-18", "下午 12-18"),
+                        _ => ("18-24", "晚间 18-24")
+                    };
+                    GetOrCreate(timeBuckets, bucketKey, bucketLabel).Add(normalizedOutcome, selfRow);
+                }
+
+                if (detail.TeamBanHeroes.Count + detail.EnemyBanHeroes.Count > 0)
+                {
+                    result.BanEnabledMatches++;
+                    var teamBans = selfInEnemies ? detail.EnemyBanHeroes : detail.TeamBanHeroes;
+                    var enemyBans = selfInEnemies ? detail.TeamBanHeroes : detail.EnemyBanHeroes;
+
+                    foreach (var h in teamBans)
+                    {
+                        if (string.IsNullOrWhiteSpace(h)) continue;
+                        var key = h.Trim();
+                        if (!banStats.TryGetValue(key, out var bs))
+                        {
+                            bs = new DashenBanStatDto
+                            {
+                                HeroName = key,
+                                RoleName = DashenCatalog.ResolveHero(key, key).RoleName
+                            };
+                            banStats[key] = bs;
+                        }
+                        bs.TeamBans++;
+                        bs.TotalBans++;
+                    }
+                    foreach (var h in enemyBans)
+                    {
+                        if (string.IsNullOrWhiteSpace(h)) continue;
+                        var key = h.Trim();
+                        if (!banStats.TryGetValue(key, out var bs))
+                        {
+                            bs = new DashenBanStatDto
+                            {
+                                HeroName = key,
+                                RoleName = DashenCatalog.ResolveHero(key, key).RoleName
+                            };
+                            banStats[key] = bs;
+                        }
+                        bs.EnemyBans++;
+                        bs.TotalBans++;
+                    }
+                }
+            }
+            catch
+            {
+                // Skip unreadable or corrupt cached match file
+            }
+        }
+
+        var decidedTotal = result.Wins + result.Losses;
+        result.WinRate = decidedTotal > 0 ? Math.Round(result.Wins * 100.0 / decidedTotal, 1) : 0;
+
+        result.Maps = maps.Values
+            .Select(a =>
+            {
+                var dto = a.ToDto();
+                if (mapHeroCounts.TryGetValue(dto.Label, out var heroMap) && heroMap.Count > 0)
+                {
+                    var top = heroMap
+                        .OrderByDescending(kv => kv.Value.Wins)
+                        .ThenByDescending(kv => kv.Value.Games)
+                        .ThenBy(kv => kv.Key, StringComparer.Ordinal)
+                        .First();
+                    var drawSuffix = top.Value.Draws > 0 ? $"{top.Value.Draws}平" : string.Empty;
+                    dto.SubLabel = $"{top.Key} {top.Value.Wins}胜{top.Value.Losses}负{drawSuffix}";
+                }
+                else
+                {
+                    dto.SubLabel = string.Empty;
+                }
+                return dto;
+            })
+            .OrderByDescending(g => g.Games)
+            .ThenByDescending(g => g.WinRate)
+            .ToList();
+
+        result.Heroes = heroes.Values
+            .Select(a => a.ToDto())
+            .OrderByDescending(g => g.Games)
+            .ThenByDescending(g => g.WinRate)
+            .ToList();
+
+        result.PartySizes = partySizes
+            .OrderBy(kv => kv.Key)
+            .Select(kv => kv.Value.ToDto())
+            .ToList();
+
+        var bucketOrder = new[] { "00-06", "06-12", "12-18", "18-24" };
+        result.TimeBuckets = bucketOrder
+            .Where(k => timeBuckets.TryGetValue(k, out var acc) && acc.Games > 0)
+            .Select(k => timeBuckets[k].ToDto())
+            .ToList();
+
+        result.TopBannedHeroes = banStats.Values
+            .Select(b =>
+            {
+                b.BanRate = result.BanEnabledMatches > 0
+                    ? Math.Round(b.TotalBans * 100.0 / result.BanEnabledMatches, 1)
+                    : 0;
+                return b;
+            })
+            .OrderByDescending(b => b.TotalBans)
+            .ThenBy(b => b.HeroName, StringComparer.Ordinal)
+            .Take(12)
+            .ToList();
+
+        var orderedTrend = trendPoints
+            .OrderBy(p => p.BeginTs)
+            .ThenBy(p => p.MatchId, StringComparer.Ordinal)
+            .ToList();
+        var recentTrend = orderedTrend
+            .Skip(Math.Max(0, orderedTrend.Count - 30))
+            .ToList();
+        var netDelta = 0;
+        foreach (var pt in recentTrend)
+        {
+            netDelta += pt.Result switch
+            {
+                "win" => 1,
+                "loss" => -1,
+                _ => 0
+            };
+            pt.NetDelta = netDelta;
+        }
+        result.RecentTrend = recentTrend;
+
+        var records = new List<DashenLocalRecordDto>(6);
+        if (maxKills != null) records.Add(maxKills);
+        if (maxFinalHits != null) records.Add(maxFinalHits);
+        if (maxDamage != null) records.Add(maxDamage);
+        if (maxHealing != null) records.Add(maxHealing);
+        if (maxResist != null) records.Add(maxResist);
+        if (maxDuration != null) records.Add(maxDuration);
+        result.Records = records;
+
+        if (result.TotalCachedMatches == 0)
+            result.Notice = "暂无本地缓存对局，请先在战绩面板查看对局详情。";
+        else if (result.SelfMatches == 0 && !hasRoleId && !hasBattleTag)
+            result.Notice = "未绑定当前账号，仅统计本地缓存对局总数。";
+        else if (result.SelfMatches == 0)
+            result.Notice = $"本地已缓存 {result.TotalCachedMatches} 场对局，但未匹配到本人记录。";
+
+        return result;
+    }
+
+    internal static string ExtractMatchIdFromCacheFileName(string fileName)
+    {
+        var stem = Path.GetFileNameWithoutExtension(fileName);
+        if (string.IsNullOrWhiteSpace(stem))
+            return string.Empty;
+
+        var parts = stem.Split('_');
+        if (parts.Length >= 4 &&
+            string.Equals(parts[0], "v2", StringComparison.OrdinalIgnoreCase) &&
+            IsHex8(parts[^1]))
+        {
+            if (parts.Length >= 5 && string.Equals(parts[1], "self", StringComparison.OrdinalIgnoreCase))
+                return string.Join("_", parts[3..^1]);
+            return string.Join("_", parts[2..^1]);
+        }
+
+        // Legacy v2_<token>_<uuid>.json cache naming (before _<hash8> suffix)
+        if (parts.Length >= 3 &&
+            string.Equals(parts[0], "v2", StringComparison.OrdinalIgnoreCase) &&
+            Guid.TryParse(parts[^1], out _))
+        {
+            return parts[^1];
+        }
+
+        return string.Empty;
+    }
+
+    private static bool IsHex8(string s)
+    {
+        if (s.Length != 8)
+            return false;
+        foreach (var ch in s)
+        {
+            if (!Uri.IsHexDigit(ch))
+                return false;
+        }
+        return true;
+    }
+
+    public List<string> GetCachedMatchIds(string? customCacheDir = null)
+    {
+        var cacheDir = string.IsNullOrWhiteSpace(customCacheDir) ? _matchCacheDir : customCacheDir;
+        if (!Directory.Exists(cacheDir))
+            return new List<string>();
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var fi in new DirectoryInfo(cacheDir).EnumerateFiles("v2_*.json"))
+        {
+            var matchId = ExtractMatchIdFromCacheFileName(fi.Name);
+            if (string.IsNullOrWhiteSpace(matchId))
+            {
+                try
+                {
+                    var json = File.ReadAllText(fi.FullName);
+                    using var doc = JsonDocument.Parse(json);
+                    using var extracted = ExtractMatchDetailRoot(doc.RootElement);
+                    var obj = extracted != null && extracted.RootElement.ValueKind == JsonValueKind.Object
+                        ? extracted.RootElement
+                        : doc.RootElement;
+                    if (obj.ValueKind == JsonValueKind.Object)
+                        matchId = (GetStr(obj, "matchId", "id", "gameId", "recordId") ?? string.Empty).Trim();
+                }
+                catch
+                {
+                    // Skip unreadable or corrupt cached match file
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(matchId))
+                matchId = Path.GetFileNameWithoutExtension(fi.Name);
+
+            if (!string.IsNullOrWhiteSpace(matchId))
+                seen.Add(matchId);
+        }
+
+        return seen.ToList();
     }
 
     public void Dispose()

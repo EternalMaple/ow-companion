@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>守望先锋小助手</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23161b26'/%3E%3Ctext x='32' y='43' font-family='Segoe UI,Arial,sans-serif' font-size='28' font-weight='800' text-anchor='middle' fill='%23f99e1a'%3EOW%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -65,6 +66,13 @@
     <select id="seasonFilter" class="select">
       <option value="">全部国服赛季</option>
     </select>
+    <select id="highlightTypeFilter" class="select">
+      <option value="">全部类型</option>
+      <option value="全场最佳">全场最佳</option>
+      <option value="亮眼表现">亮眼表现</option>
+      <option value="手动录制">手动录制</option>
+      <option value="__untagged__">未打标签</option>
+    </select>
     <select id="timeRangeFilter" class="select">
       <option value="">全部时间</option>
       <option value="today">今天</option>
@@ -83,6 +91,7 @@
       <option value="newest">最新录制优先</option>
       <option value="oldest">最早录制优先</option>
       <option value="largest">文件体积从大到小</option>
+      <option value="longest">时长从长到短</option>
       <option value="hero">按英雄排序</option>
     </select>
     <label class="fav-toggle">
@@ -91,6 +100,9 @@
     </label>
     <button class="btn btn-sm" id="btnToggleBatch">批量管理</button>
     <div class="stats-text" id="statsText">0 个视频</div>
+    <button type="button" class="btn btn-sm hidden" id="btnResetFilters" title="清除当前所有筛选条件">重置筛选</button>
+    <button type="button" class="btn btn-sm" id="btnOpenPotgStats" title="查看本地视频库统计">库统计</button>
+    <button type="button" class="btn btn-sm" id="btnToggleGridDensity" title="切换视频卡片排列密度（标准 / 紧凑）">紧凑视图</button>
   </section>
 
   <section class="hero-stats-bar hidden" id="heroStatsBar"></section>
@@ -103,8 +115,21 @@
     <div class="input-group batch-tag-group">
       <input type="text" id="batchTagInput" class="input input-sm" placeholder="输入标签..." />
       <button class="btn btn-sm" id="btnBatchTag">批量打标签</button>
+      <button type="button" class="btn btn-sm" id="btnBatchUntag" title="从选中视频中批量移除输入标签">移标签</button>
     </div>
+    <div class="input-group batch-meta-group">
+      <select id="batchHeroSelect" class="select select-sm" aria-label="批量修改英雄">
+        <option value="">改英雄...</option>
+      </select>
+      <select id="batchMapSelect" class="select select-sm" aria-label="批量修改地图">
+        <option value="">改地图...</option>
+      </select>
+      <button type="button" class="btn btn-sm" id="btnBatchApplyMeta">应用</button>
+    </div>
+    <button class="btn btn-sm" id="btnBatchFav">★ 批量收藏</button>
+    <button class="btn btn-sm" id="btnBatchUnfav">☆ 取消收藏</button>
     <button class="btn btn-sm btn-accent" id="btnBatchExport">批量压制/导出</button>
+    <button class="btn btn-sm btn-accent" id="btnBatchConcat">🎞 合并为集锦</button>
     <button class="btn btn-sm btn-danger" id="btnBatchDelete">移入回收站</button>
   </section>
 
@@ -211,10 +236,15 @@
               <input type="checkbox" id="statsAutoRefreshChk" />
               <span>每 15 秒检查战绩</span>
             </label>
+            <button type="button" class="btn btn-sm" id="btnStatsOpenEncounters" title="查看本地缓存对局中多次遇到的同队与对手">🤝 历史相遇榜</button>
+            <button type="button" class="btn btn-sm" id="btnStatsOpenAnalytics" title="基于本地对局缓存分析地图/英雄/开黑人数/时段胜率与 Ban 榜（0 网络请求）">📈 本地深度分析</button>
             <button type="button" class="btn btn-sm" id="btnStatsClearCache" title="清空本地战绩内存与磁盘缓存">清空战绩缓存</button>
             <span id="statsFooterStatus" class="hint-text"></span>
           </div>
         </div>
+
+        <!-- Bookmarked / Pinned Players Bar -->
+        <div id="statsBookmarksBar" class="stats-bookmarks-bar hidden"></div>
 
         <!-- Recent Query History Chips -->
         <div id="statsHistoryBar" class="stats-history-bar hidden"></div>
@@ -270,6 +300,7 @@
               <span id="statsPlayerTag" class="stats-player-tag">-</span>
               <span id="statsPlayerTitle" class="tag-pill type hidden"></span>
               <span id="statsPlayerLevel" class="tag-pill season hidden"></span>
+              <span id="statsPlayerHonor" class="tag-pill honor hidden"></span>
               <span id="statsPlayerGameTime" class="tag-pill hidden"></span>
               <span id="statsModeSeasonBadge" class="tag-pill map"></span>
               <span id="statsCacheBadge" class="web-tool-badge hidden">本地缓存</span>
@@ -277,9 +308,13 @@
             <div id="statsRecentSummaryStrip" class="stats-recent-strip"></div>
           </div>
           <div class="stats-profile-actions">
+            <button type="button" class="btn btn-sm" id="btnStatsBookmarkPlayer" title="收藏/取消收藏当前玩家">☆ 收藏玩家</button>
+            <button type="button" class="btn btn-sm" id="btnStatsComparePlayer" title="与另一位玩家并排对比战绩">⚔ 战绩对比</button>
             <button type="button" class="btn btn-sm btn-accent" id="btnStatsRefreshNow" title="跳过当前玩家的首页缓存，重新查询战绩">立即刷新</button>
           </div>
         </div>
+
+        <div id="statsPopupEncounterBanner" class="stats-popup-encounter hidden"></div>
 
         <!-- Competitive Role Ranks Row (4 Equal Cards) -->
         <div id="statsRoleRanksWrap" class="stats-role-wrap">
@@ -287,6 +322,9 @@
           <div id="statsRoleModeNote" class="hint-text hidden">快速游戏不计入竞技段位，以下为当前/对应赛季竞技职责段位参考：</div>
           <div id="statsRoleRanksGrid" class="stats-role-grid"></div>
         </div>
+
+        <!-- Season Queue Summary Strip (Verified KPIs only, no radar/fake records) -->
+        <div id="statsQueueSummaryBar" class="stats-queue-summary hidden"></div>
       </section>
 
       <!-- Sub-Tabs: 最近对局 / 赛季英雄数据 / 近7天战报 -->
@@ -308,6 +346,7 @@
 
         <!-- Sub-Tab 1: Recent Matches -->
         <div id="statsMatchesPane" class="stats-subtab-pane">
+          <div id="statsRecentAnalyticsBar" class="stats-recent-analytics hidden"></div>
           <div id="statsMatchFilterBar" class="stats-match-filter-bar">
             <div class="stats-mode-toggle" id="statsMatchResultToggle" role="group" aria-label="对局胜负筛选">
               <button type="button" class="mode-seg-btn stats-res-filter-btn active" data-res-filter="all">全部</button>
@@ -321,8 +360,14 @@
               <option value="输出">输出</option>
               <option value="支援">支援</option>
             </select>
+            <select id="statsMatchMapFilter" class="select select-sm">
+              <option value="">全部地图</option>
+            </select>
             <input type="text" id="statsMatchHeroSearch" class="input input-sm" placeholder="筛选英雄名..." />
+            <label class="fav-toggle stats-noted-toggle"><input type="checkbox" id="statsMatchNotedOnly" /><span>仅看有笔记</span></label>
             <span id="statsMatchFilterCount" class="hint-text"></span>
+            <button type="button" class="btn btn-sm" id="btnStatsExportMatchesCsv" title="导出当前筛选的对局记录为 CSV">⬇ 导出 CSV</button>
+            <button type="button" class="btn btn-sm" id="btnStatsPrefetchMatches" title="按频控安全间隔依次缓存当前列表前 10 局详情，用于丰富本地深度分析与相遇榜">📥 缓存对局详情</button>
           </div>
           <div id="statsMatchList" class="stats-match-list"></div>
           <div id="statsLoadMoreWrap" class="stats-load-more-wrap hidden">
@@ -333,17 +378,27 @@
         <!-- Sub-Tab 2: Season Hero Stats -->
         <div id="statsHeroesPane" class="stats-subtab-pane hidden">
           <div id="statsHeroControlsBar" class="stats-hero-controls-bar">
-            <div id="statsHeroQueueToggle" class="stats-mode-toggle" role="group" aria-label="队列筛选">
-              <button type="button" class="mode-seg-btn hero-queue-btn active" data-queue="all">全部</button>
-              <button type="button" class="mode-seg-btn hero-queue-btn" data-queue="preset">预设职责</button>
-              <button type="button" class="mode-seg-btn hero-queue-btn" data-queue="open">开放职责</button>
-              <button type="button" class="mode-seg-btn hero-queue-btn" data-queue="v6">6v6</button>
+            <div class="stats-hero-controls-left">
+              <div id="statsHeroQueueToggle" class="stats-mode-toggle" role="group" aria-label="队列筛选">
+                <button type="button" class="mode-seg-btn hero-queue-btn active" data-queue="all">全部</button>
+                <button type="button" class="mode-seg-btn hero-queue-btn" data-queue="preset">预设职责</button>
+                <button type="button" class="mode-seg-btn hero-queue-btn" data-queue="open">开放职责</button>
+                <button type="button" class="mode-seg-btn hero-queue-btn" data-queue="v6">6v6</button>
+              </div>
+              <select id="statsHeroRoleFilter" class="select select-sm" aria-label="职责筛选">
+                <option value="">全部职责</option>
+                <option value="重装">重装</option>
+                <option value="输出">输出</option>
+                <option value="支援">支援</option>
+              </select>
+              <input type="text" id="statsHeroSearch" class="input input-sm" placeholder="搜索英雄名..." />
             </div>
             <div id="statsHeroMetricToggle" class="stats-mode-toggle" role="group" aria-label="指标维度">
               <button type="button" class="mode-seg-btn hero-metric-btn active" data-metric="ave">场均</button>
               <button type="button" class="mode-seg-btn hero-metric-btn" data-metric="per10">每10分钟</button>
               <button type="button" class="mode-seg-btn hero-metric-btn" data-metric="total">赛季累计</button>
             </div>
+            <button type="button" class="btn btn-sm" id="btnStatsExportHeroesCsv" title="导出当前赛季英雄数据为 CSV">⬇ 导出 CSV</button>
           </div>
           <div id="statsHeroTableWrap" class="stats-hero-table-wrap"></div>
         </div>
@@ -378,6 +433,12 @@
       <div class="modal-body player-layout">
         <div class="player-pane">
           <video id="videoPlayer" controls playsinline></video>
+          <div id="playerClipTrack" class="clip-track" title="点击轨道跳转到对应时间">
+            <div id="playerClipRangeFill" class="clip-track-range hidden"></div>
+            <div id="playerClipInMarker" class="clip-track-marker in hidden"></div>
+            <div id="playerClipOutMarker" class="clip-track-marker out hidden"></div>
+            <div id="playerClipPlayhead" class="clip-track-playhead"></div>
+          </div>
           <div class="speed-bar">
             <span>倍速：</span>
             <button class="chip speed-btn" data-rate="0.5">0.5x</button>
@@ -388,6 +449,22 @@
             <button class="chip" id="btnNextVideo" title="下一个视频">下一条 ▶</button>
             <span class="orig-file-name" id="playerOrigName"></span>
           </div>
+          <div class="clip-bar" id="playerClipBar">
+            <button type="button" class="chip" id="btnClipSetIn" title="快捷键 I">设为入点 [I]</button>
+            <button type="button" class="chip" id="btnClipSetOut" title="快捷键 O">设为出点 [O]</button>
+            <button type="button" class="chip" id="btnPlayerAutoCut" title="自动识别特写结束与片尾开始并填入选区">✨ 自动切点</button>
+            <span class="clip-range-text" id="playerClipRangeText">未设选区</span>
+            <button type="button" class="chip" id="btnClipLoopToggle" title="循环播放入点到出点">循环选区</button>
+            <button type="button" class="chip" id="btnClipClear">清空</button>
+            <button type="button" class="chip chip-accent" id="btnClipExport">导出选区</button>
+            <button type="button" class="chip" id="btnClipExportGif" title="将当前 A/B 选区直接以 GIF 动图模式导出">🎞 选区转GIF</button>
+            <span class="clip-bar-sep"></span>
+            <button type="button" class="chip" id="btnPlayerSetCover" title="截取当前画面作为相册卡片封面">🖼 设为封面</button>
+            <button type="button" class="chip" id="btnPlayerSnapshot" title="截取当前原画 PNG 复制到剪贴板">📷 截图复制</button>
+            <button type="button" class="chip" id="btnPlayerSaveSnapshot" title="保存当前原画 PNG 到默认导出目录">💾 存图</button>
+            <span class="clip-shortcut-hint" title="Space 播放/暂停 · ←/→ ±3秒 · J/L ±5秒 · 0-9 进度跳转 · [/] ±0.1秒 · ,/. 逐帧 · I/O 设入出点 · M 静音 · F 全屏 · Ctrl+S 保存">⌨ 快捷键</span>
+          </div>
+          <div id="playerMediaSpecs" class="player-media-specs hidden"></div>
         </div>
         <div class="meta-pane">
           <div class="form-row">
@@ -424,6 +501,7 @@
             <div class="spacer"></div>
             <button class="btn" id="btnPlayerTrimExport" title="以当前播放时间作为裁剪起点导出">从此处裁剪导出</button>
             <button class="btn" id="btnPlayerExport">压制 / 改名导出</button>
+            <button type="button" class="btn" id="btnPlayerCopyCaption" title="复制视频标题、英雄、地图与标签文案">📋 复制文案</button>
             <button class="btn btn-accent" id="btnSaveMeta">保存标注</button>
           </div>
         </div>
@@ -561,9 +639,31 @@
 
         <div id="visualEnhanceBox" class="custom-box">
           <div class="trim-header">
-            <span>竖屏构图与 HUD 隐私保护（非无损/非 GIF 模式生效）</span>
+            <span>画面与音频增强（非无损/非 GIF 模式生效）</span>
           </div>
           <div class="trim-options-col">
+            <div class="trim-option-row">
+              <label for="expAudioMode">音频处理</label>
+              <div class="trim-right">
+                <select id="expAudioMode" class="select select-sm">
+                  <option value="keep">保持原声</option>
+                  <option value="mute">静音导出（适合配 BGM）</option>
+                  <option value="normalize">音量标准化（均衡响度）</option>
+                </select>
+              </div>
+            </div>
+            <div class="trim-option-row">
+              <label for="expSpeed">播放变速</label>
+              <div class="trim-right">
+                <select id="expSpeed" class="select select-sm">
+                  <option value="0.5">0.5x 慢动作特写</option>
+                  <option value="0.75">0.75x 轻慢动作</option>
+                  <option value="1" selected>1.0x 原速（默认）</option>
+                  <option value="1.25">1.25x 轻加速</option>
+                  <option value="1.5">1.5x 加速</option>
+                </select>
+              </div>
+            </div>
             <div class="trim-option-row">
               <label class="inline-check"><input type="checkbox" id="expVertical9x16" /> <span>一键 9:16 竖屏转码（抖音 / 小红书 / B站竖屏）</span></label>
               <div class="trim-right">
@@ -620,8 +720,10 @@
 
         <div id="exportDoneActions" class="done-actions hidden">
           <button class="btn btn-accent" id="btnCopyExportedFile">复制文件（可直接 Ctrl+V 发微信/QQ）</button>
+          <button type="button" class="btn" id="btnPreviewExported">▶ 预览成品</button>
           <button class="btn" id="btnRevealExported">打开所在文件夹</button>
         </div>
+        <div id="exportPreviewWrap" class="export-preview-wrap hidden"></div>
       </div>
       <div class="modal-footer">
         <button class="btn hidden" id="btnCancelExport">取消任务</button>
@@ -731,9 +833,14 @@
             </div>
           </div>
         </div>
-        <div class="info-box cache-box">
-          <div><strong>缩略图缓存：</strong><span id="setCacheInfo">统计中...</span></div>
-          <button type="button" class="btn btn-sm" id="btnClearCache">清理缩略图缓存</button>
+        <div class="custom-box" id="setThumbCacheBox">
+          <div class="form-row">
+            <label>本地缩略图缓存</label>
+            <div class="input-group" style="align-items:center; flex-wrap:wrap; gap:8px;">
+              <span id="thumbCacheStatus" class="hint-text">正在统计...</span>
+              <button type="button" class="btn btn-sm" id="btnCleanThumbCache">清理缩略图缓存</button>
+            </div>
+          </div>
         </div>
         <div class="info-box cache-box" id="setUpdateBox">
           <div>
@@ -741,6 +848,16 @@
             <div class="hint-text" id="setUpdateHint">启动后自动检查更新，也可随时手动检查。</div>
           </div>
           <button type="button" class="btn btn-sm" id="btnCheckUpdate">检查更新</button>
+        </div>
+        <div class="info-box cache-box" id="setBackupBox">
+          <div>
+            <strong>标注与车队收藏备份：</strong><span class="hint-text">导出或恢复视频标题、收藏、标签、战绩书签与对局笔记</span>
+          </div>
+          <div class="backup-actions">
+            <button type="button" class="btn btn-sm" id="btnExportMetadataBackup">导出备份</button>
+            <button type="button" class="btn btn-sm" id="btnImportMetadataBackup">恢复备份</button>
+            <input type="file" id="metadataBackupFile" accept=".json" class="hidden" />
+          </div>
         </div>
       </div>
       <div class="modal-footer">
@@ -885,6 +1002,10 @@
               <div class="form-row">
                 <label>开镜相对灵敏度（%）</label>
                 <input type="number" id="memoScopedSens" class="input" min="0.1" max="100" step="0.1" placeholder="例如：37.89" />
+                <div class="chip-group memo-scoped-presets">
+                  <button type="button" class="chip memo-scoped-preset" data-scoped="37.89">黑百合/安娜 1:1 (37.89)</button>
+                  <button type="button" class="chip memo-scoped-preset" data-scoped="51.47">艾什 1:1 (51.47)</button>
+                </div>
               </div>
             </div>
             <div class="custom-box">
@@ -962,6 +1083,215 @@
       <div class="modal-footer">
         <div class="spacer"></div>
         <button class="btn" data-close="linksModal">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Multi-Clip Highlight Concat Modal -->
+  <div id="concatModal" class="modal-backdrop hidden">
+    <div class="modal modal-md">
+      <div class="modal-header">
+        <h2>合并高光集锦</h2>
+        <button class="icon-btn" data-close="concatModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <div class="concat-list-header">
+            <label>片段顺序（至少保留 2 个片段，可上下调整或移除）</label>
+            <div class="concat-sort-actions">
+              <button type="button" class="chip" id="btnConcatSortAsc">按录制时间正序</button>
+              <button type="button" class="chip" id="btnConcatSortDesc">按录制时间倒序</button>
+            </div>
+          </div>
+          <div id="concatClipList" class="concat-clip-list"></div>
+          <div id="concatDurationSummary" class="hint-text concat-dur-summary hidden"></div>
+        </div>
+        <div class="form-row">
+          <label>输出文件名</label>
+          <input type="text" id="concatOutputName" class="input" placeholder="OW_高光集锦_YYYY-MM-DD" />
+        </div>
+        <div class="form-grid-4 concat-opts-grid">
+          <div class="form-row">
+            <label>分辨率</label>
+            <select id="concatRes" class="select">
+              <option value="1080" selected>1080p</option>
+              <option value="720">720p</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>帧率</label>
+            <select id="concatFps" class="select">
+              <option value="60" selected>60 fps</option>
+              <option value="30">30 fps</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>音频处理</label>
+            <select id="concatAudioMode" class="select">
+              <option value="keep">保持原声</option>
+              <option value="mute">静音导出</option>
+              <option value="normalize">音量标准化</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>目标体积（MB）</label>
+            <input type="number" id="concatTargetSizeMb" class="input" min="1" max="500" step="0.5" placeholder="留空=高清画质" />
+          </div>
+        </div>
+        <div class="trim-box">
+          <div class="trim-options-col">
+            <div class="trim-option-row">
+              <label class="inline-check"><input type="checkbox" id="concatTrimIntro" /> <span>裁掉每段特写</span></label>
+              <div class="trim-right">
+                <input type="number" id="concatIntroSec" class="input num-sm" min="0" step="0.1" value="5.2" />
+                <span class="unit-text">秒</span>
+              </div>
+            </div>
+            <div class="trim-option-row">
+              <label class="inline-check"><input type="checkbox" id="concatTrimOutro" checked /> <span>裁掉每段片尾</span></label>
+              <div class="trim-right">
+                <input type="number" id="concatOutroSec" class="input num-sm" min="0" step="0.1" value="4.5" />
+                <span class="unit-text">秒</span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="form-row">
+          <label>输出方式</label>
+          <div class="stats-mode-toggle" id="concatDestToggle" role="group" aria-label="集锦输出方式">
+            <button type="button" class="mode-seg-btn concat-dest-btn active" data-dest="clipboard">输出到剪贴板（关闭软件自动清理）</button>
+            <button type="button" class="mode-seg-btn concat-dest-btn" data-dest="folder">保存到指定文件夹</button>
+          </div>
+        </div>
+        <div id="concatOutputDirRow" class="form-row hidden">
+          <label>导出目录</label>
+          <div class="input-group">
+            <input type="text" id="concatOutputDir" class="input" />
+            <button type="button" class="btn" id="btnPickConcatDir">浏览...</button>
+          </div>
+        </div>
+        <div id="concatProgressBox" class="progress-box hidden">
+          <div class="progress-track"><div class="progress-fill" id="concatProgressFill"></div></div>
+          <div class="progress-meta">
+            <span id="concatProgressText">准备中...</span>
+            <span id="concatProgressPct">0%</span>
+          </div>
+        </div>
+        <div id="concatDoneActions" class="done-actions hidden">
+          <button type="button" class="btn btn-accent" id="btnCopyConcatFile">复制文件（可直接 Ctrl+V 发微信/QQ）</button>
+          <button type="button" class="btn" id="btnPreviewConcat">▶ 预览集锦</button>
+          <button type="button" class="btn" id="btnRevealConcatFile">打开所在文件夹</button>
+        </div>
+        <div id="concatPreviewWrap" class="export-preview-wrap hidden"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn hidden" id="btnCancelConcat">取消任务</button>
+        <div class="spacer"></div>
+        <button type="button" class="btn" data-close="concatModal">关闭</button>
+        <button type="button" class="btn btn-accent" id="btnStartConcat">开始合并导出</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Local POTG Library Stats Modal -->
+  <div id="potgStatsModal" class="modal-backdrop hidden">
+    <div class="modal modal-md">
+      <div class="modal-header">
+        <h2>本地视频库统计</h2>
+        <button class="icon-btn" data-close="potgStatsModal">✕</button>
+      </div>
+      <div class="modal-body" id="potgStatsBody"></div>
+      <div id="dupScanResult" class="dup-scan-result hidden"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-sm" id="btnScanDuplicates" title="使用 SHA-256 精确扫描当前目录完全相同的重复视频">🔍 检测重复视频</button>
+        <div class="spacer"></div>
+        <button type="button" class="btn" data-close="potgStatsModal">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Player Side-by-Side PK Comparison Modal -->
+  <div id="statsCompareModal" class="modal-backdrop hidden">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h2>战绩并排对比 (PK)</h2>
+        <button class="icon-btn" data-close="statsCompareModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="compare-selector-bar">
+          <select id="compareQuickSelect" class="select select-sm" aria-label="快捷选择对比玩家">
+            <option value="">快捷选择收藏/好友...</option>
+          </select>
+          <input type="text" id="compareTagInput" class="input input-sm" placeholder="输入对方 BattleTag，如 Player#12345" />
+          <button type="button" class="btn btn-sm btn-accent" id="btnRunCompare">开始对比</button>
+          <span id="compareStatus" class="hint-text"></span>
+        </div>
+        <div id="compareBody" class="compare-body">
+          <div class="hint-text" style="padding:20px;text-align:center;">请选择收藏/好友或输入对方 BattleTag 开始对比。</div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <div class="spacer"></div>
+        <button type="button" class="btn" data-close="statsCompareModal">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Local History Encounters Modal -->
+  <div id="statsEncountersModal" class="modal-backdrop hidden">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h2>本地历史相遇榜（0 网络请求 · 来自本地对局缓存）</h2>
+        <button class="icon-btn" data-close="statsEncountersModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="encounters-controls">
+          <div class="stats-mode-toggle" id="encountersFilterToggle" role="group" aria-label="相遇筛选">
+            <button type="button" class="mode-seg-btn enc-filter-btn active" data-enc-filter="all">全部常遇</button>
+            <button type="button" class="mode-seg-btn enc-filter-btn" data-enc-filter="ally">同队福将</button>
+            <button type="button" class="mode-seg-btn enc-filter-btn" data-enc-filter="enemy">常见对手</button>
+          </div>
+          <input type="text" id="encountersSearchInput" class="input input-sm" placeholder="筛选 BattleTag / 地图..." />
+          <span id="encountersStatus" class="hint-text"></span>
+        </div>
+        <div id="encountersBody" class="encounters-body">
+          <div class="hint-text" style="padding:20px;text-align:center;">正在读取本地对局缓存...</div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <div class="spacer"></div>
+        <button type="button" class="btn" data-close="statsEncountersModal">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Local Offline Analytics Modal -->
+  <div id="statsAnalyticsModal" class="modal-backdrop hidden">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h2>本地战绩深度分析（0 网络请求 · 来自本地对局缓存）</h2>
+        <button class="icon-btn" data-close="statsAnalyticsModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="encounters-controls">
+          <span id="analyticsStatus" class="hint-text">正在读取本地对局缓存...</span>
+        </div>
+        <div class="analytics-tabs-bar">
+          <div class="stats-mode-toggle" id="analyticsTabToggle" role="group" aria-label="分析视图切换">
+            <button type="button" class="mode-seg-btn analytics-tab-btn active" data-ana-tab="overview">概览与走势</button>
+            <button type="button" class="mode-seg-btn analytics-tab-btn" data-ana-tab="tables">地图与英雄榜</button>
+            <button type="button" class="mode-seg-btn analytics-tab-btn" data-ana-tab="notes">复盘笔记</button>
+          </div>
+          <input type="text" id="analyticsSearchInput" class="input input-sm hidden" placeholder="筛选地图 / 英雄 / 笔记..." />
+        </div>
+        <div id="analyticsBody" class="analytics-body">
+          <div class="hint-text" style="padding:20px;text-align:center;">正在分析本地对局缓存...</div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-sm" id="btnExportAnalyticsCsv">⬇ 导出分析 CSV</button>
+        <div class="spacer"></div>
+        <button type="button" class="btn" data-close="statsAnalyticsModal">关闭</button>
       </div>
     </div>
   </div>

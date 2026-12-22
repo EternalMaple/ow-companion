@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -32,6 +33,7 @@ public sealed class LocalApiServer : IDisposable
     private readonly Func<DashenCredential?> _openDashenAuth;
     private readonly Func<CancellationToken, Task<UpdateCheckResult>>? _checkForUpdate;
     private readonly Action<DashenPlayerWindowRequest>? _openPlayerWindow;
+    private readonly Action<string>? _copyImageToClipboard;
     private readonly HttpListener _listener = new();
     private readonly CancellationTokenSource _cts = new();
     private Task? _listenTask;
@@ -50,7 +52,8 @@ public sealed class LocalApiServer : IDisposable
         DashenStatsClient? dashenClient = null,
         Func<DashenCredential?>? openDashenAuth = null,
         Func<CancellationToken, Task<UpdateCheckResult>>? checkForUpdate = null,
-        Action<DashenPlayerWindowRequest>? openPlayerWindow = null)
+        Action<DashenPlayerWindowRequest>? openPlayerWindow = null,
+        Action<string>? copyImageToClipboard = null)
     {
         _owConfig = owConfig;
         _store = store;
@@ -64,6 +67,7 @@ public sealed class LocalApiServer : IDisposable
         _openDashenAuth = openDashenAuth ?? (() => null);
         _checkForUpdate = checkForUpdate;
         _openPlayerWindow = openPlayerWindow;
+        _copyImageToClipboard = copyImageToClipboard;
 
         Port = FindFreePort();
         _listener.Prefixes.Add(BaseUrl);
@@ -115,6 +119,12 @@ public sealed class LocalApiServer : IDisposable
             var path = req.Url?.AbsolutePath ?? "/";
             var method = req.HttpMethod.ToUpperInvariant();
 
+            if (method == "GET" && path == "/favicon.ico")
+            {
+                res.StatusCode = 204;
+                return;
+            }
+
             if (method == "GET" && (path == "/" || path == "/index.html" || path == "/style.css" || path == "/app.js"))
             {
                 await ServeEmbeddedStaticAsync(path == "/" ? "/index.html" : path, res, ct);
@@ -124,6 +134,12 @@ public sealed class LocalApiServer : IDisposable
             if ((method == "GET" || method == "HEAD") && path == "/media/video")
             {
                 await ServeVideoRangeAsync(req, res, method == "HEAD", ct);
+                return;
+            }
+
+            if ((method == "GET" || method == "HEAD") && path == "/media/export-preview")
+            {
+                await ServeExportPreviewAsync(req, res, method == "HEAD", ct);
                 return;
             }
 
@@ -142,6 +158,17 @@ public sealed class LocalApiServer : IDisposable
         catch (OperationCanceledException)
         {
             // Server shutting down
+        }
+        catch (RequestPayloadTooLargeException ex)
+        {
+            try
+            {
+                await WriteJsonAsync(res, 413, new { error = ex.Message }, ct);
+            }
+            catch
+            {
+                // Ignore response write failures after client abort
+            }
         }
         catch (Exception ex)
         {
@@ -260,6 +287,30 @@ public sealed class LocalApiServer : IDisposable
                 await WriteJsonAsync(res, 200, new { videos, filteredOutCount }, ct);
                 break;
             }
+            case ("GET", "/api/videos/probe"):
+            {
+                var id = req.QueryString["id"] ?? req.QueryString["name"];
+                var fullPath = ResolveSafeVideoPath(id);
+                if (fullPath == null || !File.Exists(fullPath))
+                {
+                    await WriteJsonAsync(res, 404, new { error = "找不到视频文件" }, ct);
+                    return;
+                }
+                var ff = FfmpegService.ResolveFfmpegPath(_store.GetSettings().CustomFfmpegPath);
+                if (!ff.Available)
+                {
+                    await WriteJsonAsync(res, 200, new VideoProbeInfo
+                    {
+                        Available = false,
+                        FileSizeBytes = new FileInfo(fullPath).Length,
+                        Message = "未检测到 FFmpeg，无法探测详细参数"
+                    }, ct);
+                    return;
+                }
+                var probe = await _ffmpeg.ProbeVideoInfoAsync(ff.Path, fullPath, ct);
+                await WriteJsonAsync(res, 200, probe, ct);
+                break;
+            }
             case ("POST", "/api/videos/metadata"):
             {
                 var body = await ReadJsonAsync<UpdateMetadataRequest>(req, ct);
@@ -334,6 +385,250 @@ public sealed class LocalApiServer : IDisposable
                 await WriteJsonAsync(res, 200, new { ok = true, updated, missing = ids.Count - available.Count }, ct);
                 break;
             }
+            case ("POST", "/api/videos/batch-untag"):
+            {
+                var body = await ReadJsonAsync<BatchTagRequest>(req, ct);
+                var tag = body?.Tag?.Trim() ?? string.Empty;
+                if (body?.Ids == null || body.Ids.Count == 0 || string.IsNullOrWhiteSpace(tag))
+                {
+                    await WriteJsonAsync(res, 400, new { error = "请选择视频并输入标签" }, ct);
+                    return;
+                }
+                var directory = _owConfig.GetActiveVideoPath(_store.GetSettings());
+                var ids = body.Ids.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                var available = ids.Where(id =>
+                {
+                    var p = ResolveVideoPath(directory, id);
+                    return p != null && File.Exists(p);
+                }).ToList();
+                var updated = _store.RemoveVideoTag(available, tag);
+                await WriteJsonAsync(res, 200, new { ok = true, updated, missing = ids.Count - available.Count }, ct);
+                break;
+            }
+            case ("GET", "/api/videos/duplicates"):
+            {
+                var activePath = _owConfig.GetActiveVideoPath(_store.GetSettings());
+                var videos = LoadVideos(activePath, out _);
+                var response = new DuplicateScanResponse
+                {
+                    TotalScanned = videos.Count
+                };
+
+                var sizeGroups = videos
+                    .Where(v => v.SizeBytes > 0)
+                    .GroupBy(v => v.SizeBytes)
+                    .Where(g => g.Count() >= 2);
+
+                var groups = new List<DuplicateVideoGroupDto>();
+                foreach (var sizeGroup in sizeGroups)
+                {
+                    var byHash = new Dictionary<string, List<VideoItem>>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var v in sizeGroup)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (string.IsNullOrWhiteSpace(v.FullPath) || !File.Exists(v.FullPath))
+                            continue;
+                        try
+                        {
+                            using var fs = new FileStream(v.FullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                            using var sha = SHA256.Create();
+                            var hashBytes = await sha.ComputeHashAsync(fs, ct);
+                            var hex = Convert.ToHexString(hashBytes).ToLowerInvariant();
+                            if (!byHash.TryGetValue(hex, out var bucket))
+                            {
+                                bucket = new List<VideoItem>();
+                                byHash[hex] = bucket;
+                            }
+                            bucket.Add(v);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
+                            // Skip locked or inaccessible files safely
+                        }
+                    }
+
+                    foreach (var (hex, matches) in byHash)
+                    {
+                        if (matches.Count < 2) continue;
+                        var sorted = matches
+                            .OrderByDescending(v => v.Metadata.Favorite)
+                            .ThenByDescending(v => !string.IsNullOrWhiteSpace(v.Metadata.Alias))
+                            .ThenBy(v => v.LastModified)
+                            .Select(v => new DuplicateVideoItemDto
+                            {
+                                Id = v.Id,
+                                FileName = v.FileName,
+                                SizeBytes = v.SizeBytes,
+                                LastModified = v.LastModified,
+                                Hero = !string.IsNullOrWhiteSpace(v.Metadata.Hero) ? v.Metadata.Hero : v.DetectedHero,
+                                Map = !string.IsNullOrWhiteSpace(v.Metadata.Map) ? v.Metadata.Map : v.DetectedMap,
+                                Alias = v.Metadata.Alias ?? string.Empty,
+                                Favorite = v.Metadata.Favorite
+                            })
+                            .ToList();
+
+                        var wasted = sizeGroup.Key * (sorted.Count - 1);
+                        groups.Add(new DuplicateVideoGroupDto
+                        {
+                            Sha256 = hex,
+                            SizeBytes = sizeGroup.Key,
+                            WastedBytes = wasted,
+                            Videos = sorted
+                        });
+                    }
+                }
+
+                response.Groups = groups.OrderByDescending(g => g.WastedBytes).ToList();
+                response.DuplicateGroupCount = response.Groups.Count;
+                response.ExtraFileCount = response.Groups.Sum(g => g.Videos.Count - 1);
+                response.TotalWastedBytes = response.Groups.Sum(g => g.WastedBytes);
+                await WriteJsonAsync(res, 200, response, ct);
+                break;
+            }
+            case ("POST", "/api/videos/batch-meta"):
+            {
+                var body = await ReadJsonAsync<BatchMetaRequest>(req, ct);
+                if (body?.Ids is not { Count: > 0 } ||
+                    (!body.Favorite.HasValue && body.Hero == null && body.Map == null))
+                {
+                    await WriteJsonAsync(res, 400, new { error = "请选择视频并至少指定一个要更新的字段" }, ct);
+                    return;
+                }
+                var directory = _owConfig.GetActiveVideoPath(_store.GetSettings());
+                var ids = body.Ids.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                var available = ids.Where(id =>
+                {
+                    var p = ResolveVideoPath(directory, id);
+                    return p != null && File.Exists(p);
+                }).ToList();
+                var updated = _store.BatchUpdateMetadata(available, body.Favorite, body.Hero, body.Map);
+                await WriteJsonAsync(res, 200, new { ok = true, updated, missing = ids.Count - available.Count }, ct);
+                break;
+            }
+            case ("POST", "/api/videos/thumb-frame"):
+            {
+                var body = await ReadJsonAsync<ThumbFrameRequest>(req, ct);
+                var fullPath = ResolveSafeVideoPath(body?.VideoId);
+                if (body == null || fullPath == null || !File.Exists(fullPath))
+                {
+                    await WriteJsonAsync(res, 400, new { error = "找不到源视频文件" }, ct);
+                    return;
+                }
+                if (!double.IsFinite(body.TimeSec) || body.TimeSec < 0)
+                {
+                    await WriteJsonAsync(res, 400, new { error = "无效的时间戳" }, ct);
+                    return;
+                }
+                var settings = _store.GetSettings();
+                var ff = FfmpegService.ResolveFfmpegPath(settings.CustomFfmpegPath);
+                if (!ff.Available)
+                {
+                    await WriteJsonAsync(res, 400, new { error = "未检测到 ffmpeg.exe，无法截取封面帧。" }, ct);
+                    return;
+                }
+                var fi = new FileInfo(fullPath);
+                var thumbPath = FfmpegService.GetThumbCachePath(_store.ThumbCacheDir, fi.FullName, fi.Length, fi.LastWriteTimeUtc);
+                Directory.CreateDirectory(_store.ThumbCacheDir);
+                var ok = await _ffmpeg.CaptureCustomThumbnailAsync(ff.Path, fullPath, thumbPath, body.TimeSec, ct);
+                if (!ok)
+                {
+                    await WriteJsonAsync(res, 500, new { error = "截取封面帧失败" }, ct);
+                    return;
+                }
+                var mediaVersion = $"{Path.GetFileNameWithoutExtension(thumbPath)}_{DateTime.UtcNow.Ticks}";
+                await WriteJsonAsync(res, 200, new { ok = true, mediaVersion }, ct);
+                break;
+            }
+            case ("POST", "/api/videos/snapshot"):
+            {
+                var body = await ReadJsonAsync<VideoSnapshotRequest>(req, ct);
+                var fullPath = ResolveSafeVideoPath(body?.VideoId);
+                if (body == null || fullPath == null || !File.Exists(fullPath))
+                {
+                    await WriteJsonAsync(res, 400, new { error = "找不到源视频文件" }, ct);
+                    return;
+                }
+                if (!double.IsFinite(body.TimeSec) || body.TimeSec < 0)
+                {
+                    await WriteJsonAsync(res, 400, new { error = "无效的时间戳" }, ct);
+                    return;
+                }
+                var settings = _store.GetSettings();
+                var ff = FfmpegService.ResolveFfmpegPath(settings.CustomFfmpegPath);
+                if (!ff.Available)
+                {
+                    await WriteJsonAsync(res, 400, new { error = "未检测到 ffmpeg.exe，无法截取高清截图。" }, ct);
+                    return;
+                }
+                var outDir = body.CopyToClipboard
+                    ? _ffmpeg.ClipboardTempDir
+                    : (!string.IsNullOrWhiteSpace(body.OutputDir)
+                        ? body.OutputDir
+                        : Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory));
+                Directory.CreateDirectory(outDir);
+                var stem = Path.GetFileNameWithoutExtension(fullPath);
+                var safeName = FfmpegService.SanitizeFileName($"{stem}_{DateTime.Now:yyyyMMdd_HHmmss_fff}", ".png");
+                var pngPath = Path.Combine(outDir, safeName);
+                var ok = await _ffmpeg.CaptureSnapshotPngAsync(ff.Path, fullPath, pngPath, body.TimeSec, ct);
+                if (!ok)
+                {
+                    await WriteJsonAsync(res, 500, new { error = "截取高清截图失败" }, ct);
+                    return;
+                }
+                if (body.CopyToClipboard)
+                {
+                    if (_copyImageToClipboard != null)
+                        _copyImageToClipboard(pngPath);
+                    else
+                        _copyFilesToClipboard([pngPath]);
+                }
+                await WriteJsonAsync(res, 200, new { ok = true, outputPath = pngPath, copiedToClipboard = body.CopyToClipboard }, ct);
+                break;
+            }
+            case ("GET", "/api/metadata/export"):
+            {
+                var payload = new MetadataBackupPayload
+                {
+                    SchemaVersion = 1,
+                    ExportedAt = DateTime.UtcNow,
+                    Videos = _store.GetAllMetadataSnapshot(),
+                    Bookmarks = _store.GetDashenBookmarks(),
+                    MatchNotes = _store.GetMatchNotes()
+                };
+                await WriteJsonAsync(res, 200, payload, ct);
+                break;
+            }
+            case ("POST", "/api/metadata/import"):
+            {
+                var body = await ReadJsonAsync<MetadataImportRequest>(req, ct);
+                var hasVideos = body?.Videos is { Count: > 0 };
+                var hasBookmarks = body?.Bookmarks is { Count: > 0 };
+                var hasMatchNotes = body?.MatchNotes is { Count: > 0 };
+                if (body == null || (!hasVideos && !hasBookmarks && !hasMatchNotes))
+                {
+                    await WriteJsonAsync(res, 400, new { error = "备份数据为空，请至少包含视频标注、战绩书签或对局复盘笔记。" }, ct);
+                    return;
+                }
+                var overwriteQuery = string.Equals(req.QueryString["overwrite"], "true", StringComparison.OrdinalIgnoreCase);
+                var overwriteExisting = body.OverwriteExisting || overwriteQuery;
+                var backupPayload = new MetadataBackupPayload
+                {
+                    SchemaVersion = body.SchemaVersion > 0 ? body.SchemaVersion : 1,
+                    ExportedAt = body.ExportedAt ?? DateTime.UtcNow,
+                    Videos = body.Videos != null
+                        ? new Dictionary<string, VideoMetadata>(body.Videos, StringComparer.OrdinalIgnoreCase)
+                        : new Dictionary<string, VideoMetadata>(StringComparer.OrdinalIgnoreCase),
+                    Bookmarks = body.Bookmarks ?? new List<DashenBookmarkDto>(),
+                    MatchNotes = body.MatchNotes
+                };
+                var (videosImported, bookmarksImported, matchNotesImported) = _store.ImportBackup(backupPayload, overwriteExisting);
+                await WriteJsonAsync(res, 200, new { ok = true, videosImported, bookmarksImported, matchNotesImported }, ct);
+                break;
+            }
             case ("GET", "/api/cache/info"):
             {
                 var info = GetThumbCacheInfo();
@@ -344,6 +639,51 @@ public sealed class LocalApiServer : IDisposable
             {
                 var removed = ClearThumbCache();
                 await WriteJsonAsync(res, 200, new { ok = true, removed }, ct);
+                break;
+            }
+            case ("GET", "/api/cache/thumbs"):
+            {
+                var count = 0;
+                long totalBytes = 0;
+                if (Directory.Exists(_store.ThumbCacheDir))
+                {
+                    foreach (var fi in new DirectoryInfo(_store.ThumbCacheDir).EnumerateFiles())
+                    {
+                        if (!fi.Extension.Equals(".jpg", StringComparison.OrdinalIgnoreCase) &&
+                            !fi.Extension.Equals(".tmp", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        count++;
+                        totalBytes += fi.Length;
+                    }
+                }
+                await WriteJsonAsync(res, 200, new { count, totalBytes }, ct);
+                break;
+            }
+            case ("POST", "/api/cache/thumbs/clean"):
+            {
+                var deletedCount = 0;
+                long freedBytes = 0;
+                if (Directory.Exists(_store.ThumbCacheDir))
+                {
+                    foreach (var fi in new DirectoryInfo(_store.ThumbCacheDir).EnumerateFiles())
+                    {
+                        if (!fi.Extension.Equals(".jpg", StringComparison.OrdinalIgnoreCase) &&
+                            !fi.Extension.Equals(".tmp", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        try
+                        {
+                            var len = fi.Length;
+                            fi.Delete();
+                            deletedCount++;
+                            freedBytes += len;
+                        }
+                        catch
+                        {
+                            // Skip locked or concurrently removed thumbnail cache files
+                        }
+                    }
+                }
+                await WriteJsonAsync(res, 200, new { ok = true, deletedCount, freedBytes }, ct);
                 break;
             }
             case ("POST", "/api/migrate"):
@@ -460,6 +800,45 @@ public sealed class LocalApiServer : IDisposable
                     body.OutputToClipboard && !body.DeferClipboard
                         ? path => _copyFilesToClipboard([path])
                         : null);
+                await WriteJsonAsync(res, 200, job, ct);
+                break;
+            }
+            case ("POST", "/api/export/concat"):
+            {
+                var body = await ReadJsonAsync<ConcatExportRequest>(req, ct);
+                if (body?.VideoIds == null || body.VideoIds.Count < 2 || body.VideoIds.Count > 15)
+                {
+                    await WriteJsonAsync(res, 400, new { error = "合集拼接需选择 2 至 15 个视频" }, ct);
+                    return;
+                }
+                if (body.TargetSizeMb is < 1 or > 500)
+                {
+                    await WriteJsonAsync(res, 400, new { error = "目标体积应为 1 至 500 MB" }, ct);
+                    return;
+                }
+                var paths = new List<string>(body.VideoIds.Count);
+                foreach (var id in body.VideoIds)
+                {
+                    var resolved = ResolveSafeVideoPath(id);
+                    if (resolved == null || !File.Exists(resolved))
+                    {
+                        await WriteJsonAsync(res, 400, new { error = $"找不到源视频文件：{id}" }, ct);
+                        return;
+                    }
+                    paths.Add(resolved);
+                }
+                var settings = _store.GetSettings();
+                var ff = FfmpegService.ResolveFfmpegPath(settings.CustomFfmpegPath);
+                if (!ff.Available)
+                {
+                    await WriteJsonAsync(res, 400, new { error = "未检测到 ffmpeg.exe，无法拼接多段视频。" }, ct);
+                    return;
+                }
+                var job = _ffmpeg.StartConcatJob(
+                    paths,
+                    body,
+                    ff,
+                    body.OutputToClipboard ? p => _copyFilesToClipboard([p]) : null);
                 await WriteJsonAsync(res, 200, job, ct);
                 break;
             }
@@ -871,10 +1250,100 @@ public sealed class LocalApiServer : IDisposable
                 }
                 break;
             }
+            case ("GET", "/api/dashen/encounters"):
+            {
+                var cred = _dashenStore.Load();
+                var rawBnetIds = req.QueryString["bnetIds"];
+                if (!string.IsNullOrWhiteSpace(rawBnetIds))
+                {
+                    var ids = rawBnetIds
+                        .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .Take(24)
+                        .ToList();
+                    var encounters = _dashenClient.QueryEncountersByBnetIds(ids, cred?.RoleId);
+                    await WriteJsonAsync(res, 200, new { encounters }, ct);
+                }
+                else
+                {
+                    var minMatches = int.TryParse(req.QueryString["minMatches"], out var parsedMin)
+                        ? Math.Clamp(parsedMin, 1, 10)
+                        : 2;
+                    var limit = int.TryParse(req.QueryString["limit"], out var parsedLimit)
+                        ? Math.Clamp(parsedLimit, 1, 100)
+                        : 50;
+                    var items = _dashenClient.GetTopEncounters(cred?.RoleId, minMatches: minMatches, limit: limit);
+                    await WriteJsonAsync(res, 200, new { items }, ct);
+                }
+                break;
+            }
+            case ("GET", "/api/dashen/bookmarks"):
+            {
+                var bookmarks = _store.GetDashenBookmarks();
+                await WriteJsonAsync(res, 200, new { bookmarks }, ct);
+                break;
+            }
+            case ("POST", "/api/dashen/bookmarks"):
+            {
+                var body = await ReadJsonAsync<DashenBookmarkDto>(req, ct);
+                if (body == null ||
+                    (string.IsNullOrWhiteSpace(body.BattleTag) && string.IsNullOrWhiteSpace(body.CustomerToken)))
+                {
+                    await WriteJsonAsync(res, 400, new { error = "请至少提供战网 ID（BattleTag）或 CustomerToken。" }, ct);
+                    return;
+                }
+                var saved = _store.UpsertDashenBookmark(body);
+                await WriteJsonAsync(res, 200, new { ok = true, bookmark = saved }, ct);
+                break;
+            }
+            case ("DELETE", "/api/dashen/bookmarks"):
+            {
+                var id = req.QueryString["id"] ?? string.Empty;
+                var deleted = _store.DeleteDashenBookmark(id);
+                await WriteJsonAsync(res, 200, new { ok = deleted }, ct);
+                break;
+            }
+            case ("GET", "/api/dashen/match-notes"):
+            {
+                await WriteJsonAsync(res, 200, new { notes = _store.GetMatchNotes() }, ct);
+                break;
+            }
+            case ("POST", "/api/dashen/match-notes"):
+            {
+                var body = await ReadJsonAsync<SaveMatchNoteRequest>(req, ct);
+                var matchId = body?.MatchId?.Trim() ?? string.Empty;
+                if (string.IsNullOrEmpty(matchId) || matchId.Length > 128)
+                {
+                    await WriteJsonAsync(res, 400, new { error = "请提供有效的对局 ID（1-128 字符）。" }, ct);
+                    return;
+                }
+                var saved = _store.SaveMatchNote(matchId, body?.Note, body?.Tags);
+                await WriteJsonAsync(res, 200, new { ok = true, note = saved, deleted = saved == null }, ct);
+                break;
+            }
+            case ("DELETE", "/api/dashen/match-notes"):
+            {
+                var matchId = req.QueryString["matchId"] ?? string.Empty;
+                var deleted = _store.DeleteMatchNote(matchId);
+                await WriteJsonAsync(res, 200, new { ok = true, deleted }, ct);
+                break;
+            }
             case ("POST", "/api/dashen/cache-clear"):
             {
                 var (memoryCleared, diskCleared) = _dashenClient.ClearAllCaches();
                 await WriteJsonAsync(res, 200, new { ok = true, memoryCleared, diskCleared }, ct);
+                break;
+            }
+            case ("GET", "/api/dashen/local-analytics"):
+            {
+                var cred = _dashenStore.Load();
+                var analytics = _dashenClient.ComputeLocalAnalytics(cred?.RoleId, cred?.SavedBattleTag);
+                await WriteJsonAsync(res, 200, analytics, ct);
+                break;
+            }
+            case ("GET", "/api/dashen/cached-match-ids"):
+            {
+                await WriteJsonAsync(res, 200, new { ids = _dashenClient.GetCachedMatchIds() }, ct);
                 break;
             }
             default:
@@ -910,6 +1379,17 @@ public sealed class LocalApiServer : IDisposable
 
             var meta = _store.GetMetadata(fi.Name);
             var thumbPath = FfmpegService.GetThumbCachePath(_store.ThumbCacheDir, fi.FullName, fi.Length, fi.LastWriteTimeUtc);
+            var thumbExists = File.Exists(thumbPath);
+            var mediaVersion = thumbExists
+                ? $"{Path.GetFileNameWithoutExtension(thumbPath)}_{File.GetLastWriteTimeUtc(thumbPath).Ticks}"
+                : Path.GetFileNameWithoutExtension(thumbPath);
+
+            var ext = fi.Extension;
+            var durationSec = ext.Equals(".mp4", StringComparison.OrdinalIgnoreCase) ||
+                              ext.Equals(".mov", StringComparison.OrdinalIgnoreCase) ||
+                              ext.Equals(".m4v", StringComparison.OrdinalIgnoreCase)
+                ? OverwatchMp4MetadataParser.TryReadDurationSeconds(fi.FullName)
+                : 0;
 
             list.Add(new VideoItem
             {
@@ -928,9 +1408,10 @@ public sealed class LocalApiServer : IDisposable
                 RawHeroId = mp4Info?.HeroId,
                 RawMapId = mp4Info?.MapId,
                 MetadataSource = metaSource,
+                DurationSec = durationSec,
                 Metadata = meta,
-                MediaVersion = Path.GetFileNameWithoutExtension(thumbPath),
-                HasThumb = File.Exists(thumbPath)
+                MediaVersion = mediaVersion,
+                HasThumb = thumbExists
             });
         }
 
@@ -1024,6 +1505,27 @@ public sealed class LocalApiServer : IDisposable
         await res.OutputStream.WriteAsync(bytes, ct);
     }
 
+    private async Task ServeExportPreviewAsync(HttpListenerRequest req, HttpListenerResponse res, bool isHead, CancellationToken ct)
+    {
+        var jobId = req.QueryString["jobId"] ?? string.Empty;
+        var job = string.IsNullOrWhiteSpace(jobId) ? null : _ffmpeg.GetJobStatus(jobId);
+        if (job is not { State: "completed" } ||
+            string.IsNullOrWhiteSpace(job.OutputPath) ||
+            !File.Exists(job.OutputPath))
+        {
+            res.StatusCode = 404;
+            return;
+        }
+
+        var contentType = Path.GetExtension(job.OutputPath).ToLowerInvariant() switch
+        {
+            ".gif" => "image/gif",
+            ".webm" => "video/webm",
+            _ => "video/mp4"
+        };
+        await ServeFileRangeAsync(job.OutputPath, contentType, req, res, isHead, ct);
+    }
+
     private async Task ServeVideoRangeAsync(HttpListenerRequest req, HttpListenerResponse res, bool isHead, CancellationToken ct)
     {
         var fullPath = ResolveSafeVideoPath(req.QueryString["name"]);
@@ -1033,11 +1535,17 @@ public sealed class LocalApiServer : IDisposable
             return;
         }
 
-        await using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        var totalLength = fs.Length;
-        res.ContentType = Path.GetExtension(fullPath).Equals(".webm", StringComparison.OrdinalIgnoreCase)
+        var contentType = Path.GetExtension(fullPath).Equals(".webm", StringComparison.OrdinalIgnoreCase)
             ? "video/webm"
             : "video/mp4";
+        await ServeFileRangeAsync(fullPath, contentType, req, res, isHead, ct);
+    }
+
+    private static async Task ServeFileRangeAsync(string fullPath, string contentType, HttpListenerRequest req, HttpListenerResponse res, bool isHead, CancellationToken ct)
+    {
+        await using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        var totalLength = fs.Length;
+        res.ContentType = contentType;
         res.Headers.Add("Accept-Ranges", "bytes");
 
         var rangeHeader = req.Headers["Range"];
@@ -1114,10 +1622,48 @@ public sealed class LocalApiServer : IDisposable
         await stream.CopyToAsync(res.OutputStream, ct);
     }
 
-    private static async Task<T?> ReadJsonAsync<T>(HttpListenerRequest req, CancellationToken ct)
+    private sealed class RequestPayloadTooLargeException(string message) : Exception(message);
+
+    private static string FormatPayloadLimitMessage(int maxBytes) =>
+        maxBytes >= 1024 * 1024
+            ? $"请求体超过限制（最大 {maxBytes / (1024 * 1024)} MB）"
+            : $"请求体超过限制（最大 {maxBytes} 字节）";
+
+    internal static async Task<string> ReadStreamTextLimitedAsync(
+        Stream stream,
+        Encoding encoding,
+        int maxBytes,
+        CancellationToken ct)
     {
-        using var reader = new StreamReader(req.InputStream, Encoding.UTF8);
-        var text = await reader.ReadToEndAsync(ct);
+        if (maxBytes < 0) throw new ArgumentOutOfRangeException(nameof(maxBytes));
+
+        using var ms = new MemoryStream(Math.Min(Math.Max(maxBytes, 0), 4096));
+        var buffer = new byte[Math.Min(8192, Math.Max(maxBytes + 1, 1))];
+        var total = 0;
+
+        while (true)
+        {
+            var remainingAllowed = maxBytes + 1 - total;
+            var toRead = Math.Min(buffer.Length, remainingAllowed);
+            var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), ct);
+            if (read == 0) break;
+
+            total += read;
+            if (total > maxBytes)
+                throw new RequestPayloadTooLargeException(FormatPayloadLimitMessage(maxBytes));
+
+            ms.Write(buffer, 0, read);
+        }
+
+        return ms.Length == 0 ? string.Empty : encoding.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+    }
+
+    private static async Task<T?> ReadJsonAsync<T>(HttpListenerRequest req, CancellationToken ct, int maxBytes = 10 * 1024 * 1024)
+    {
+        if (req.ContentLength64 > maxBytes)
+            throw new RequestPayloadTooLargeException(FormatPayloadLimitMessage(maxBytes));
+
+        var text = await ReadStreamTextLimitedAsync(req.InputStream, Encoding.UTF8, maxBytes, ct);
         if (string.IsNullOrWhiteSpace(text)) return default;
         return JsonSerializer.Deserialize<T>(text, JsonOpts);
     }
@@ -1134,6 +1680,16 @@ public sealed class LocalApiServer : IDisposable
 
     private static int MapDashenStatusCode(int statusCode) =>
         statusCode is 400 or 401 or 403 or 404 or 429 ? statusCode : 502;
+
+    private sealed class MetadataImportRequest
+    {
+        public int SchemaVersion { get; set; } = 1;
+        public DateTime? ExportedAt { get; set; }
+        public Dictionary<string, VideoMetadata>? Videos { get; set; }
+        public List<DashenBookmarkDto>? Bookmarks { get; set; }
+        public Dictionary<string, DashenMatchNoteDto>? MatchNotes { get; set; }
+        public bool OverwriteExisting { get; set; }
+    }
 
     public void Dispose()
     {

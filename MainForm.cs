@@ -44,7 +44,8 @@ public sealed class MainForm : Form
             _dashenClient,
             OpenDashenAuthOnUiThread,
             CheckForUpdateManuallyAsync,
-            OpenPlayerWindowOnUiThread);
+            OpenPlayerWindowOnUiThread,
+            CopyImageToClipboardOnUiThread);
 
         Load += OnFormLoad;
         FormClosing += OnFormClosing;
@@ -320,6 +321,16 @@ public sealed class MainForm : Form
             var files = new StringCollection();
             files.AddRange(filePaths);
             Clipboard.SetFileDropList(files);
+        });
+    }
+
+    private void CopyImageToClipboardOnUiThread(string imagePath)
+    {
+        Invoke(() =>
+        {
+            using var img = Image.FromFile(imagePath);
+            using var bmp = new Bitmap(img);
+            Clipboard.SetImage(bmp);
         });
     }
 

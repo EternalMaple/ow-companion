@@ -254,6 +254,30 @@ internal static class Program
             exports.CancelJob(ids[0]))
             throw new InvalidOperationException("同名输出、延迟复制或任务终态异常。");
 
+        // 导出预览支持 404（不存在）、200（完整字节）以及 206 Range 拖动。
+        using (var missingPreview = http.GetAsync(baseUrl + "media/export-preview?jobId=nonexistent").GetAwaiter().GetResult())
+        {
+            if (missingPreview.StatusCode != System.Net.HttpStatusCode.NotFound)
+                throw new InvalidOperationException("不存在的导出预览应返回 404。");
+        }
+        var expectedPreviewBytes = File.ReadAllBytes(paths[0]);
+        using (var fullPreview = http.GetAsync(baseUrl + $"media/export-preview?jobId={Uri.EscapeDataString(ids[0])}").GetAwaiter().GetResult())
+        {
+            if (fullPreview.StatusCode != System.Net.HttpStatusCode.OK ||
+                !fullPreview.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult().SequenceEqual(expectedPreviewBytes))
+                throw new InvalidOperationException("导出预览应返回 200 与完整文件字节。");
+        }
+        using (var rangeReq = new HttpRequestMessage(HttpMethod.Get, baseUrl + $"media/export-preview?jobId={Uri.EscapeDataString(ids[0])}"))
+        {
+            rangeReq.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, 1);
+            using var rangePreview = http.SendAsync(rangeReq).GetAwaiter().GetResult();
+            var rangeBytes = rangePreview.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
+            if (rangePreview.StatusCode != System.Net.HttpStatusCode.PartialContent ||
+                rangeBytes.Length != 2 ||
+                !rangeBytes.SequenceEqual(expectedPreviewBytes[..2]))
+                throw new InvalidOperationException("导出预览 Range: bytes=0-1 应返回 206 与前 2 字节。");
+        }
+
         var endpoint = baseUrl + "api/export/copy-clipboard";
         using var invalid = http.PostAsJsonAsync(endpoint, new { jobIds = new[] { ids[0], "missing" } }).GetAwaiter().GetResult();
         if (invalid.StatusCode != System.Net.HttpStatusCode.BadRequest || writes.Count != 0)
@@ -315,6 +339,29 @@ internal static class Program
             store.AddVideoTag([video, video], "重试") != 1 ||
             !new MetadataStore(directory).GetMetadata(video).Tags.SequenceEqual(new[] { "五杀", "重试" }))
             throw new InvalidOperationException("批量标签保存重试或重新加载异常。");
+
+        // 批量元数据更新：收藏设置、缺失计数、列表回读与还原。
+        using (var favResp = http.PostAsJsonAsync(baseUrl + "api/videos/batch-meta", new { ids = new[] { video, "missing.mp4" }, favorite = true }).GetAwaiter().GetResult())
+        {
+            favResp.EnsureSuccessStatusCode();
+            using var favDoc = JsonDocument.Parse(favResp.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+            if (favDoc.RootElement.GetProperty("updated").GetInt32() != 1 ||
+                favDoc.RootElement.GetProperty("missing").GetInt32() != 1)
+                throw new InvalidOperationException("批量元数据更新返回计数异常。");
+        }
+        using (var videosDoc = JsonDocument.Parse(http.GetStringAsync(baseUrl + "api/videos").GetAwaiter().GetResult()))
+        {
+            var item = videosDoc.RootElement.GetProperty("videos")[0];
+            if (!item.GetProperty("metadata").GetProperty("favorite").GetBoolean())
+                throw new InvalidOperationException("批量收藏后 /api/videos 未反映 favorite: true。");
+        }
+        using (var unfavResp = http.PostAsJsonAsync(baseUrl + "api/videos/batch-meta", new { ids = new[] { video }, favorite = false }).GetAwaiter().GetResult())
+        {
+            unfavResp.EnsureSuccessStatusCode();
+            using var unfavDoc = JsonDocument.Parse(unfavResp.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+            if (unfavDoc.RootElement.GetProperty("updated").GetInt32() != 1)
+                throw new InvalidOperationException("批量取消收藏未还原状态。");
+        }
     }
 
     private static int RunSmokeTest()
@@ -383,10 +430,10 @@ internal static class Program
                 {
                     Ok = true,
                     HasUpdate = false,
-                    CurrentVersion = "1.3.2",
+                    CurrentVersion = "1.4.0",
                     Edition = "Lite",
-                    LatestVersion = "1.3.2",
-                    Message = "当前已是最新版本（v1.3.2 · Lite）"
+                    LatestVersion = "1.4.0",
+                    Message = "当前已是最新版本（v1.4.0 · Lite）"
                 }),
                 openPlayerWindow: req => capturedPlayerWindow = req);
             server.Start();
@@ -409,7 +456,7 @@ internal static class Program
                 var statusRoot = statusDoc.RootElement;
                 var appVersion = statusRoot.GetProperty("appVersion").GetString();
                 var appEdition = statusRoot.GetProperty("appEdition").GetString();
-                if (appVersion != "1.3.2" || appEdition is not ("Lite" or "Full"))
+                if (appVersion != "1.4.0" || appEdition is not ("Lite" or "Full"))
                     throw new InvalidOperationException($"Unexpected appVersion/appEdition in /api/status: {appVersion} / {appEdition}");
             }
 
@@ -423,8 +470,8 @@ internal static class Program
                 var uRoot = updateCheckDoc.RootElement;
                 if (!uRoot.GetProperty("ok").GetBoolean() ||
                     uRoot.GetProperty("hasUpdate").GetBoolean() ||
-                    uRoot.GetProperty("currentVersion").GetString() != "1.3.2" ||
-                    uRoot.GetProperty("message").GetString() != "当前已是最新版本（v1.3.2 · Lite）")
+                    uRoot.GetProperty("currentVersion").GetString() != "1.4.0" ||
+                    uRoot.GetProperty("message").GetString() != "当前已是最新版本（v1.4.0 · Lite）")
                     throw new InvalidOperationException($"POST /api/update/check response unexpected: {updateCheckJson}");
             }
 
@@ -513,6 +560,50 @@ internal static class Program
             var parsedCut = FfmpegService.ParseAutoCutOutput(26.77, fakeStderr);
             if (!parsedCut.DetectedIntro || !parsedCut.DetectedOutro || Math.Abs(parsedCut.IntroEndSec - 4.93) > 0.02 || Math.Abs(parsedCut.OutroStartSec - 19.22) > 0.02)
                 throw new InvalidOperationException($"AutoCut parser unexpected: {parsedCut.Message}");
+
+            // 7b. Backend 2A: AudioMode (mute/normalize), Concat filter graph & new POTG endpoints validation
+            var (vKbpsMute, aKbpsMute) = FfmpegService.ComputeTargetBitrate(9.5, 15.0, "mute");
+            if (aKbpsMute != 0 || vKbpsMute <= vKbps)
+                throw new InvalidOperationException($"Mute bitrate mismatch: vMute={vKbpsMute}, aMute={aKbpsMute}, vKeep={vKbps}");
+
+            var muteFilterStr = FfmpegService.BuildVideoFilterArgs(new ExportRequest
+            {
+                Mode = "target_size",
+                Vertical9x16 = true,
+                AudioMode = "mute"
+            }, "scale='min(1280,iw)':-2", out var muteUsesFc);
+            if (!muteUsesFc || muteFilterStr.Contains("-map 0:a?", StringComparison.Ordinal))
+                throw new InvalidOperationException($"Mute filter should omit -map 0:a?: {muteFilterStr}");
+
+            var concatClips = new List<(string Path, double StartSec, double DurationSec, bool HasAudio)>
+            {
+                ("C:\\clips\\a.mp4", 5.2, 10.0, true),
+                ("C:\\clips\\b.mp4", 0.0, 8.5, false)
+            };
+            var concatKeepArgs = FfmpegService.BuildConcatFfmpegArgs(concatClips, "C:\\out.mp4", new ConcatExportRequest { AudioMode = "keep" }, 18.5);
+            if (!concatKeepArgs.Contains("concat=n=2:v=1:a=1", StringComparison.Ordinal) ||
+                !concatKeepArgs.Contains("anullsrc=channel_layout=stereo:sample_rate=48000", StringComparison.Ordinal))
+                throw new InvalidOperationException($"Concat keep args unexpected: {concatKeepArgs}");
+
+            var concatMuteArgs = FfmpegService.BuildConcatFfmpegArgs(concatClips, "C:\\out.mp4", new ConcatExportRequest { AudioMode = "mute" }, 18.5);
+            if (!concatMuteArgs.Contains("concat=n=2:v=1:a=0", StringComparison.Ordinal) ||
+                !concatMuteArgs.Contains(" -an ", StringComparison.Ordinal))
+                throw new InvalidOperationException($"Concat mute args unexpected: {concatMuteArgs}");
+
+            var concatNormArgs = FfmpegService.BuildConcatFfmpegArgs(concatClips, "C:\\out.mp4", new ConcatExportRequest { AudioMode = "normalize" }, 18.5);
+            if (!concatNormArgs.Contains("concat=n=2:v=1:a=1", StringComparison.Ordinal) ||
+                !concatNormArgs.Contains("loudnorm=I=-16:TP=-1.5:LRA=11", StringComparison.Ordinal))
+                throw new InvalidOperationException($"Concat normalize args unexpected: {concatNormArgs}");
+
+            using (var badThumbResp = http.PostAsJsonAsync(server.BaseUrl + "api/videos/thumb-frame", new ThumbFrameRequest { VideoId = "", TimeSec = 1.0 }).GetAwaiter().GetResult())
+            using (var badSnapResp = http.PostAsJsonAsync(server.BaseUrl + "api/videos/snapshot", new VideoSnapshotRequest { VideoId = "", TimeSec = 1.0 }).GetAwaiter().GetResult())
+            using (var badConcatResp = http.PostAsJsonAsync(server.BaseUrl + "api/export/concat", new ConcatExportRequest { VideoIds = ["tracer_26-12-14_19-30-00.mp4"] }).GetAwaiter().GetResult())
+            {
+                if (badThumbResp.StatusCode != System.Net.HttpStatusCode.BadRequest ||
+                    badSnapResp.StatusCode != System.Net.HttpStatusCode.BadRequest ||
+                    badConcatResp.StatusCode != System.Net.HttpStatusCode.BadRequest)
+                    throw new InvalidOperationException($"New POTG endpoints should reject invalid inputs with 400: thumb={(int)badThumbResp.StatusCode}, snap={(int)badSnapResp.StatusCode}, concat={(int)badConcatResp.StatusCode}");
+            }
 
             var iniHttp = http.GetStringAsync(server.BaseUrl + "api/ini/movie-export").GetAwaiter().GetResult();
             var memoHttp = http.GetStringAsync(server.BaseUrl + "api/memos/controls").GetAwaiter().GetResult();
@@ -1221,6 +1312,298 @@ internal static class Program
                 capturedPlayerWindow.BattleTag != "Win#123" || capturedPlayerWindow.Season != "24")
                 throw new InvalidOperationException("Iteration 4 POST /api/dashen/open-player-window callback capture failed.");
 
+            // Iteration 5: TitleIconUrl, gameAction honor fields, QueueSummaries (preset/open/v6),
+            // RoleRanks ave/frequentHeroNames, HeroStats FinalHits GUID 603482350067646507,
+            // MatchDetail EndorsedCount & SelfHeroSwaps per-hero statMap
+            const string iter5CardJson = "{\"code\":0,\"data\":{\"battleTag\":\"Iter5#1\",\"title\":\"传奇\",\"titleIcon\":\"https://img.example/title.png\",\"gameTime\":\"100.5\"}}";
+            const string iter5CountJson = "{\"code\":0,\"data\":{\"guideCountData\":[{\"roleType\":\"damage\",\"lastRankInfo\":{\"rank_name\":\"Diamond\",\"rank_sub_tier\":2},\"matchSum\":30,\"winSum\":18,\"aveKill\":19.44,\"aveDeath\":5.26,\"aveHeroDamage\":9842.7,\"aveFinalHit\":8.34,\"frequentHeroIds\":[\"207165582859042819\",\"207165582859042819\",\"Ana\"]}],\"presetsSummaryData\":{\"matchSum\":30,\"matchWinSum\":18,\"matchLossSum\":12,\"winRate\":\"60.0\",\"aveKill\":18.0},\"openSummaryData\":{\"matchSum\":12,\"matchWinSum\":7,\"matchLossSum\":5,\"winRate\":\"58.3\",\"aveKill\":16.0},\"v6SummaryData\":{\"matchSum\":8,\"matchWinSum\":5,\"matchLossSum\":3,\"winRate\":\"62.5\",\"aveKill\":20.0},\"gameAction\":{\"getHonorsCnt\":42,\"sendHonorsCnt\":19,\"reportedCnt\":1,\"comment\":\" 值得信赖的队友 \",\"like\":5},\"presetsHeroUseSummaryList\":[{\"heroGuid\":\"207165582859042819\",\"matchSum\":10,\"gameTime\":3600,\"statAveCount\":{\"603482350067646507\":6.4},\"statPerTenMinCount\":{\"603482350067646507\":7.2}}]}}";
+            const string iter5DetailJson = "{\"code\":0,\"data\":{\"mapName\":\"漓江塔\",\"heroList\":[{\"heroGuid\":\"207165582859042819\",\"userTimeSec\":420,\"useTimeRate\":0.7,\"statMap\":{\"603482350067646495\":18,\"603482350067648392\":6.0,\"603482350067646506\":4,\"603482350067646507\":9,\"603482350067647671\":8450.4,\"603482350067646913\":320,\"603482350067648397\":1100}}],\"teammateList\":[{\"battleTag\":\"Iter5#1\",\"customerToken\":\"c-i5\",\"heroName\":\"Tracer\",\"endorserBnetIds\":[\"u1\",\"u2\",\"\"]},{\"battleTag\":\"Fallback#2\",\"customerToken\":\"c-fb\",\"heroName\":\"Ana\",\"endorsedCount\":1}],\"enemyList\":[]}}";
+            using (var i5CardDoc = JsonDocument.Parse(iter5CardJson))
+            using (var i5CountDoc = JsonDocument.Parse(iter5CountJson))
+            using (var i5DetailDoc = JsonDocument.Parse(iter5DetailJson))
+            {
+                var ov5 = DashenStatsClient.ParsePlayerOverview("Iter5#1", "c-i5", "sport", "", i5CardDoc.RootElement, i5CountDoc.RootElement, null);
+                if (ov5.TitleIconUrl != "https://img.example/title.png" ||
+                    ov5.HonorReceived != 42 || ov5.HonorSent != 19 || ov5.ReportedCount != 1 || ov5.HonorComment != "值得信赖的队友")
+                    throw new InvalidOperationException("Iteration 5 TitleIconUrl or gameAction honor fields failed.");
+
+                if (ov5.QueueSummaries.Count != 3 ||
+                    !ov5.QueueSummaries.ContainsKey("preset") || ov5.QueueSummaries["preset"].MatchSum != 30 ||
+                    !ov5.QueueSummaries.ContainsKey("open") || ov5.QueueSummaries["open"].MatchSum != 12 ||
+                    !ov5.QueueSummaries.ContainsKey("v6") || ov5.QueueSummaries["v6"].MatchSum != 8 ||
+                    ov5.Summary == null || ov5.Summary.QueueSource != "preset")
+                    throw new InvalidOperationException("Iteration 5 QueueSummaries (preset/open/v6) parsing failed.");
+
+                if (ov5.RoleRanks.Count != 1 ||
+                    Math.Abs(ov5.RoleRanks[0].AveKill - 19.4) > 0.01 ||
+                    Math.Abs(ov5.RoleRanks[0].AveDeath - 5.3) > 0.01 ||
+                    Math.Abs(ov5.RoleRanks[0].AveHeroDamage - 9843) > 0.1 ||
+                    Math.Abs(ov5.RoleRanks[0].AveFinalHit - 8.3) > 0.01 ||
+                    ov5.RoleRanks[0].FrequentHeroNames.Count != 2 ||
+                    ov5.RoleRanks[0].FrequentHeroNames[0] != "猎空" ||
+                    ov5.RoleRanks[0].FrequentHeroNames[1] != "安娜")
+                    throw new InvalidOperationException("Iteration 5 RoleRanks ave stats or FrequentHeroNames failed.");
+
+                if (ov5.HeroStats.Count != 1 ||
+                    ov5.HeroStats[0].FinalHits != 64 ||
+                    Math.Abs(ov5.HeroStats[0].AveFinalHits - 6.4) > 0.01 ||
+                    Math.Abs(ov5.HeroStats[0].Per10FinalHits - 7.2) > 0.01)
+                    throw new InvalidOperationException("Iteration 5 HeroStats FinalHits GUID 603482350067646507 failed.");
+
+                var det5 = DashenStatsClient.ParseMatchDetail("m-i5-1", i5DetailDoc.RootElement, "sport", "c-i5");
+                if (det5.Allies.Count != 2 || det5.Allies[0].EndorsedCount != 2 || det5.Allies[1].EndorsedCount != 1 ||
+                    det5.SelfHeroSwaps.Count != 1 ||
+                    det5.SelfHeroSwaps[0].Kills != 18 ||
+                    det5.SelfHeroSwaps[0].Assists != 6 ||
+                    det5.SelfHeroSwaps[0].Deaths != 4 ||
+                    det5.SelfHeroSwaps[0].FinalHits != 9 ||
+                    det5.SelfHeroSwaps[0].HeroDamage != 8450 ||
+                    det5.SelfHeroSwaps[0].Healing != 320 ||
+                    det5.SelfHeroSwaps[0].ResistDamage != 1100)
+                    throw new InvalidOperationException("Iteration 5 MatchDetail EndorsedCount or SelfHeroSwaps statMap failed.");
+            }
+
+            // Iteration 6: WeaponAccuracy / CritAccuracy GUIDs, Local Encounter Index, Bookmarks & Encounters HTTP endpoints
+            const string iter6CountJson = "{\"code\":0,\"data\":{\"presetsHeroUseSummaryList\":[{\"heroGuid\":\"207165582859042819\",\"matchSum\":5,\"gameTime\":1800,\"statAveCount\":{\"603482350067646511\":0.366,\"603482350067647458\":0.156}},{\"heroGuid\":\"Ana\",\"matchSum\":3,\"gameTime\":900,\"statAveCount\":{\"603482350067646495\":5.0}}]}}";
+            const string iter6DetailJson = "{\"code\":0,\"data\":{\"mapName\":\"漓江塔\",\"heroList\":[{\"heroGuid\":\"207165582859042819\",\"userTimeSec\":300,\"useTimeRate\":1.0,\"statMap\":{\"603482350067646511\":0.366,\"603482350067647458\":0.156}},{\"heroGuid\":\"Ana\",\"userTimeSec\":120,\"useTimeRate\":0.4,\"statMap\":{\"603482350067646495\":3}}],\"teammateList\":[],\"enemyList\":[]}}";
+            using (var i6CountDoc = JsonDocument.Parse(iter6CountJson))
+            using (var i6DetailDoc = JsonDocument.Parse(iter6DetailJson))
+            {
+                var ov6 = DashenStatsClient.ParsePlayerOverview("Iter6#1", "c-i6", "sport", "", null, i6CountDoc.RootElement, null);
+                var tracerStat = ov6.HeroStats.FirstOrDefault(h => h.HeroName == "猎空");
+                var anaStat = ov6.HeroStats.FirstOrDefault(h => h.HeroName == "安娜");
+                if (tracerStat == null || Math.Abs(tracerStat.WeaponAccuracy - 36.6) > 0.01 || Math.Abs(tracerStat.CritAccuracy - 15.6) > 0.01 ||
+                    anaStat == null || anaStat.WeaponAccuracy != 0 || anaStat.CritAccuracy != 0)
+                    throw new InvalidOperationException("Iteration 6 HeroStats WeaponAccuracy/CritAccuracy parsing failed.");
+
+                var det6 = DashenStatsClient.ParseMatchDetail("m-i6-acc", i6DetailDoc.RootElement, "sport", "c-i6");
+                if (det6.SelfHeroSwaps.Count != 2 ||
+                    Math.Abs(det6.SelfHeroSwaps[0].WeaponAccuracy - 36.6) > 0.01 ||
+                    Math.Abs(det6.SelfHeroSwaps[0].CritAccuracy - 15.6) > 0.01 ||
+                    det6.SelfHeroSwaps[1].WeaponAccuracy != 0 ||
+                    det6.SelfHeroSwaps[1].CritAccuracy != 0)
+                    throw new InvalidOperationException("Iteration 6 SelfHeroSwaps WeaponAccuracy/CritAccuracy parsing failed.");
+            }
+
+            // Encounter index test over 2 distinct cached match files (+1 duplicate cached under another token)
+            var encDataDir = Path.Combine(tempRoot, "Iter6EncounterDashen");
+            var encCacheDir = Path.Combine(encDataDir, "dashen-match-cache");
+            Directory.CreateDirectory(encCacheDir);
+            const string encMatch1 = "{\"code\":0,\"data\":{\"matchId\":\"m-enc-1\",\"mapName\":\"漓江塔\",\"matchRet\":1,\"beginTs\":1700000100,\"teamScore\":2,\"opponentScore\":1,\"teammateList\":[{\"battleTag\":\"Smoke#1234\",\"bnetId\":\"987654321\",\"customerToken\":\"c-self\",\"isSelf\":true},{\"battleTag\":\"Mate#1\",\"bnetId\":\"bnet-mate-1\",\"customerToken\":\"c-mate-1\"}],\"enemyList\":[{\"battleTag\":\"Rival#1\",\"bnetId\":\"bnet-rival-1\",\"customerToken\":\"c-rival-1\"}]}}";
+            const string encMatch2 = "{\"code\":0,\"data\":{\"matchId\":\"m-enc-2\",\"mapName\":\"国王大道\",\"matchRet\":-1,\"beginTs\":1700000200,\"teamScore\":1,\"opponentScore\":3,\"teammateList\":[{\"battleTag\":\"Smoke#1234\",\"bnetId\":\"987654321\",\"customerToken\":\"c-self\",\"isSelf\":true},{\"battleTag\":\"Rival#1\",\"bnetId\":\"bnet-rival-1\",\"customerToken\":\"c-rival-1\"}],\"enemyList\":[{\"battleTag\":\"Mate#1\",\"bnetId\":\"bnet-mate-1\",\"customerToken\":\"c-mate-1\"},{\"battleTag\":\"Once#9\",\"bnetId\":\"bnet-once-9\",\"customerToken\":\"c-once-9\"}]}}";
+            var encHash1 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes("self|987654321|m-enc-1")))[..8].ToLowerInvariant();
+            File.WriteAllText(Path.Combine(encCacheDir, $"v2_self_987654321_m-enc-1_{encHash1}.json"), encMatch1);
+            File.WriteAllText(Path.Combine(encCacheDir, "v2_c-mate-1_m-enc-1_bbbb2222.json"), encMatch1); // duplicate of m-enc-1
+            File.WriteAllText(Path.Combine(encCacheDir, "v2_self_987654321_m-enc-2_cccc3333.json"), encMatch2);
+
+            using (var encClient = new DashenStatsClient(encDataDir, new MockDashenHttpHandler(_ => (System.Net.HttpStatusCode.NotFound, "{\"code\":404}"))))
+            {
+                var topEnc = encClient.GetTopEncounters(excludeSelfRoleId: "987654321", minMatches: 2, limit: 10);
+                if (topEnc.Count != 2)
+                    throw new InvalidOperationException($"Iteration 6 GetTopEncounters expected 2 (dedup + self-excluded + minMatches=2), got {topEnc.Count}");
+
+                var mateEnc = topEnc.FirstOrDefault(e => e.BnetId == "bnet-mate-1");
+                var rivalEnc = topEnc.FirstOrDefault(e => e.BnetId == "bnet-rival-1");
+                if (mateEnc == null || mateEnc.TotalMatches != 2 || mateEnc.AllyGames != 1 || mateEnc.AllyWins != 1 || mateEnc.EnemyGames != 1 || mateEnc.EnemyLosses != 1 ||
+                    rivalEnc == null || rivalEnc.TotalMatches != 2 || rivalEnc.EnemyGames != 1 || rivalEnc.EnemyWins != 1 || rivalEnc.AllyGames != 1 || rivalEnc.AllyLosses != 1)
+                    throw new InvalidOperationException("Iteration 6 Encounter index counts or dedup mismatch.");
+
+                var byIds = encClient.QueryEncountersByBnetIds(["987654321", "bnet-mate-1", "bnet-once-9"], excludeSelfRoleId: "987654321");
+                if (byIds.ContainsKey("987654321") || !byIds.ContainsKey("bnet-mate-1") || !byIds.ContainsKey("bnet-once-9"))
+                    throw new InvalidOperationException("Iteration 6 QueryEncountersByBnetIds failed self-exclusion or lookup.");
+
+                var encDetail = encClient.QueryMatchDetailAsync(numericCred, string.Empty, "m-enc-1", "sport", CancellationToken.None).GetAwaiter().GetResult();
+                var detSelf = encDetail.Allies.FirstOrDefault(p => p.BnetId == "987654321");
+                var detMate = encDetail.Allies.FirstOrDefault(p => p.BnetId == "bnet-mate-1");
+                var detRival = encDetail.Enemies.FirstOrDefault(p => p.BnetId == "bnet-rival-1");
+                if (detSelf == null || detSelf.EncounterCount != 0 ||
+                    detMate == null || detMate.EncounterCount != 2 || !detMate.EncounterSummaryText.Contains("同队 1胜0负") || !detMate.EncounterSummaryText.Contains("对面 0胜1负") ||
+                    detRival == null || detRival.EncounterCount != 2 || !detRival.EncounterSummaryText.Contains("同队 0胜1负") || !detRival.EncounterSummaryText.Contains("对面 1胜0负"))
+                    throw new InvalidOperationException($"Iteration 6 QueryMatchDetailAsync encounter enrichment failed: mate='{detMate?.EncounterSummaryText}', rival='{detRival?.EncounterSummaryText}'");
+            }
+
+            // Bookmarks & Encounters HTTP roundtrip (including limit & minMatches query params and clamping)
+            var encHttpAll = http.GetStringAsync(server.BaseUrl + "api/dashen/encounters").GetAwaiter().GetResult();
+            var encHttpPaged = http.GetStringAsync(server.BaseUrl + "api/dashen/encounters?minMatches=1&limit=50").GetAwaiter().GetResult();
+            var encHttpClampedLow = http.GetStringAsync(server.BaseUrl + "api/dashen/encounters?minMatches=0&limit=-5").GetAwaiter().GetResult();
+            var encHttpClampedHigh = http.GetStringAsync(server.BaseUrl + "api/dashen/encounters?minMatches=99&limit=999").GetAwaiter().GetResult();
+            var encHttpIds = http.GetStringAsync(server.BaseUrl + "api/dashen/encounters?bnetIds=bnet-1,bnet-2").GetAwaiter().GetResult();
+            if (!encHttpAll.Contains("\"items\":[", StringComparison.Ordinal) ||
+                !encHttpPaged.Contains("\"items\":[", StringComparison.Ordinal) ||
+                !encHttpClampedLow.Contains("\"items\":[", StringComparison.Ordinal) ||
+                !encHttpClampedHigh.Contains("\"items\":[", StringComparison.Ordinal) ||
+                !encHttpIds.Contains("\"encounters\":{", StringComparison.Ordinal))
+                throw new InvalidOperationException("Iteration 6 GET /api/dashen/encounters response shape unexpected.");
+
+            var bmBadResp = http.PostAsync(
+                server.BaseUrl + "api/dashen/bookmarks",
+                new StringContent("{\"note\":\"empty\"}", Encoding.UTF8, "application/json")).GetAwaiter().GetResult();
+            if (bmBadResp.StatusCode != System.Net.HttpStatusCode.BadRequest)
+                throw new InvalidOperationException($"Iteration 6 POST /api/dashen/bookmarks expected 400 on empty identity, got {bmBadResp.StatusCode}");
+
+            var bmAddResp = http.PostAsync(
+                server.BaseUrl + "api/dashen/bookmarks",
+                new StringContent("{\"battleTag\":\"Friend#9999\",\"customerToken\":\"tok-bm-9\",\"bnetId\":\"bnet-bm-9\",\"note\":\"稳重主坦\"}", Encoding.UTF8, "application/json")).GetAwaiter().GetResult();
+            bmAddResp.EnsureSuccessStatusCode();
+            using var bmAddDoc = JsonDocument.Parse(bmAddResp.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+            var bmId = bmAddDoc.RootElement.GetProperty("bookmark").GetProperty("id").GetString() ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(bmId))
+                throw new InvalidOperationException("Iteration 6 POST /api/dashen/bookmarks missing id.");
+
+            // Upsert dedup by BattleTag (case-insensitive) updates note without duplicating
+            var bmUpsertResp = http.PostAsync(
+                server.BaseUrl + "api/dashen/bookmarks",
+                new StringContent("{\"battleTag\":\"friend#9999\",\"note\":\"国服双排\"}", Encoding.UTF8, "application/json")).GetAwaiter().GetResult();
+            bmUpsertResp.EnsureSuccessStatusCode();
+
+            var bmListBody = http.GetStringAsync(server.BaseUrl + "api/dashen/bookmarks").GetAwaiter().GetResult();
+            using var bmListDoc = JsonDocument.Parse(bmListBody);
+            var bmArr = bmListDoc.RootElement.GetProperty("bookmarks");
+            if (bmArr.GetArrayLength() != 1 || bmArr[0].GetProperty("note").GetString() != "国服双排")
+                throw new InvalidOperationException($"Iteration 6 GET /api/dashen/bookmarks dedup failed: {bmListBody}");
+
+            // Wave 5: Metadata & Bookmarks backup export/import assertions
+            using (var exportDoc = JsonDocument.Parse(http.GetStringAsync(server.BaseUrl + "api/metadata/export").GetAwaiter().GetResult()))
+            {
+                var eRoot = exportDoc.RootElement;
+                if (eRoot.GetProperty("schemaVersion").GetInt32() != 1 ||
+                    !eRoot.GetProperty("videos").TryGetProperty("tracer_26-12-14_19-30-00.mp4", out var exportedVid) ||
+                    exportedVid.GetProperty("tags").GetArrayLength() < 1 ||
+                    eRoot.GetProperty("bookmarks").GetArrayLength() != 1)
+                    throw new InvalidOperationException("Wave 5 GET /api/metadata/export returned unexpected payload.");
+            }
+
+            using (var emptyImportResp = http.PostAsync(
+                server.BaseUrl + "api/metadata/import",
+                new StringContent("{}", Encoding.UTF8, "application/json")).GetAwaiter().GetResult())
+            {
+                if (emptyImportResp.StatusCode != System.Net.HttpStatusCode.BadRequest)
+                    throw new InvalidOperationException($"Wave 5 empty POST /api/metadata/import expected 400, got {emptyImportResp.StatusCode}");
+            }
+
+            // Import with overwrite=false: adds new video + new bookmark, skips existing non-empty video
+            const string importJson1 = "{\"videos\":{\"tracer_26-12-14_19-30-00.mp4\":{\"alias\":\"should_skip\",\"hero\":\"猎空\"},\"genji_new.mp4\":{\"alias\":\"刀法\",\"hero\":\"源氏\",\"tags\":[\"五杀\"],\"favorite\":true}},\"bookmarks\":[{\"battleTag\":\"Imported#7777\",\"customerToken\":\"tok-imp-7\",\"note\":\"新书签\"}]}";
+            using (var impResp1 = http.PostAsync(
+                server.BaseUrl + "api/metadata/import?overwrite=false",
+                new StringContent(importJson1, Encoding.UTF8, "application/json")).GetAwaiter().GetResult())
+            {
+                impResp1.EnsureSuccessStatusCode();
+                using var impDoc1 = JsonDocument.Parse(impResp1.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+                if (!impDoc1.RootElement.GetProperty("ok").GetBoolean() ||
+                    impDoc1.RootElement.GetProperty("videosImported").GetInt32() != 1 ||
+                    impDoc1.RootElement.GetProperty("bookmarksImported").GetInt32() != 1)
+                    throw new InvalidOperationException("Wave 5 POST /api/metadata/import (overwrite=false) counts mismatch.");
+            }
+            if (store.GetMetadata("tracer_26-12-14_19-30-00.mp4").Alias == "should_skip" ||
+                store.GetMetadata("genji_new.mp4").Alias != "刀法")
+                throw new InvalidOperationException("Wave 5 import overwrite=false did not preserve existing video or save new video.");
+
+            // Import with overwrite=true: overwrites existing non-empty video
+            const string importJson2 = "{\"overwriteExisting\":true,\"videos\":{\"tracer_26-12-14_19-30-00.mp4\":{\"alias\":\"overwritten\",\"hero\":\"猎空\"}}}";
+            using (var impResp2 = http.PostAsync(
+                server.BaseUrl + "api/metadata/import",
+                new StringContent(importJson2, Encoding.UTF8, "application/json")).GetAwaiter().GetResult())
+            {
+                impResp2.EnsureSuccessStatusCode();
+                using var impDoc2 = JsonDocument.Parse(impResp2.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+                if (!impDoc2.RootElement.GetProperty("ok").GetBoolean() ||
+                    impDoc2.RootElement.GetProperty("videosImported").GetInt32() != 1)
+                    throw new InvalidOperationException("Wave 5 POST /api/metadata/import (overwrite=true) counts mismatch.");
+            }
+            if (store.GetMetadata("tracer_26-12-14_19-30-00.mp4").Alias != "overwritten")
+                throw new InvalidOperationException("Wave 5 import overwrite=true did not overwrite existing video.");
+
+            // Clean up imported bookmark so subsequent assertion expects empty bookmarks after deleting bmId
+            var importedBm = store.GetDashenBookmarks().FirstOrDefault(b => b.BattleTag == "Imported#7777");
+            if (importedBm == null || !store.DeleteDashenBookmark(importedBm.Id))
+                throw new InvalidOperationException("Wave 5 imported bookmark missing or delete failed.");
+
+            // Wave 6: FFmpeg probe stderr parser & MatchNotes persistence/backup assertions
+            const string probeSampleH264 =
+                "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'potg.mp4':\r\n" +
+                "  Duration: 00:00:18.42, start: 0.000000, bitrate: 14500 kb/s\r\n" +
+                "  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(progressive), 1920x1080 [SAR 1:1 DAR 16:9], 14300 kb/s, 60 fps, 60 tbr, 15360 tbn (default)\r\n" +
+                "  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 192 kb/s (default)\r\n";
+            var probeH264 = FfmpegService.ParseProbeStderr(probeSampleH264, 33_400_000);
+            if (!probeH264.Available ||
+                probeH264.Width != 1920 || probeH264.Height != 1080 ||
+                Math.Abs(probeH264.Fps - 60.0) > 0.01 ||
+                probeH264.BitrateKbps != 14500 ||
+                probeH264.VideoCodec != "H.264" ||
+                !probeH264.HasAudio || probeH264.AudioCodec != "AAC" ||
+                Math.Abs(probeH264.DurationSec - 18.42) > 0.01 ||
+                probeH264.FileSizeBytes != 33_400_000)
+                throw new InvalidOperationException($"Wave 6 ParseProbeStderr H.264 mismatch: w={probeH264.Width}, h={probeH264.Height}, fps={probeH264.Fps}, br={probeH264.BitrateKbps}, vc={probeH264.VideoCodec}, ac={probeH264.AudioCodec}, dur={probeH264.DurationSec}");
+
+            const string probeSampleVp9 =
+                "Input #0, matroska,webm, from 'clip.webm':\r\n" +
+                "  Duration: 00:00:12.50, start: 0.000000, bitrate: 4200 kb/s\r\n" +
+                "  Stream #0:0(eng): Video: vp9 (Profile 0), yuv420p(tv), 1280x720, SAR 1:1 DAR 16:9, 30 tbr, 1k tbn (default)\r\n";
+            var probeVp9 = FfmpegService.ParseProbeStderr(probeSampleVp9, 6_500_000);
+            if (!probeVp9.Available ||
+                probeVp9.Width != 1280 || probeVp9.Height != 720 ||
+                Math.Abs(probeVp9.Fps - 30.0) > 0.01 ||
+                probeVp9.VideoCodec != "VP9" ||
+                probeVp9.HasAudio || probeVp9.AudioCodec != string.Empty)
+                throw new InvalidOperationException($"Wave 6 ParseProbeStderr VP9 mismatch: w={probeVp9.Width}, h={probeVp9.Height}, vc={probeVp9.VideoCodec}, hasAudio={probeVp9.HasAudio}, ac='{probeVp9.AudioCodec}'");
+
+            using (var probeMissingResp = http.GetAsync(server.BaseUrl + "api/videos/probe?id=missing.mp4").GetAwaiter().GetResult())
+            {
+                if (probeMissingResp.StatusCode != System.Net.HttpStatusCode.NotFound)
+                    throw new InvalidOperationException($"Wave 6 GET /api/videos/probe missing expected 404, got {probeMissingResp.StatusCode}");
+            }
+
+            var savedNote = store.SaveMatchNote("m-note-1", "  开局绕后失误，注意大招时机  ", ["失误", "复盘", "失误", ""]);
+            if (savedNote == null || savedNote.Note != "开局绕后失误，注意大招时机" || savedNote.Tags.Count != 2 ||
+                !store.GetMatchNotes().ContainsKey("m-note-1"))
+                throw new InvalidOperationException("Wave 6 MetadataStore.SaveMatchNote failed.");
+
+            var deletedByEmpty = store.SaveMatchNote("m-note-1", "   ", []);
+            if (deletedByEmpty != null || store.GetMatchNotes().ContainsKey("m-note-1"))
+                throw new InvalidOperationException("Wave 6 MetadataStore.SaveMatchNote empty note/tags did not delete entry.");
+
+            store.SaveMatchNote("m-note-keep", "旧笔记", ["旧标签"]);
+            var mergePayload = new MetadataBackupPayload
+            {
+                MatchNotes = new Dictionary<string, DashenMatchNoteDto>(StringComparer.Ordinal)
+                {
+                    ["m-note-keep"] = new DashenMatchNoteDto { MatchId = "m-note-keep", Note = "不应覆盖", Tags = ["新"] },
+                    ["m-note-add"] = new DashenMatchNoteDto { MatchId = "m-note-add", Note = "新增复盘", Tags = ["亮点"] }
+                }
+            };
+            var (_, _, notesMerged) = store.ImportBackup(mergePayload, overwriteExisting: false);
+            if (notesMerged != 1 || store.GetMatchNotes()["m-note-keep"].Note != "旧笔记" || store.GetMatchNotes()["m-note-add"].Note != "新增复盘")
+                throw new InvalidOperationException($"Wave 6 ImportBackup MatchNotes merge failed: count={notesMerged}");
+
+            var (_, _, notesOverwritten) = store.ImportBackup(mergePayload, overwriteExisting: true);
+            if (notesOverwritten != 2 || store.GetMatchNotes()["m-note-keep"].Note != "不应覆盖")
+                throw new InvalidOperationException($"Wave 6 ImportBackup MatchNotes overwrite failed: count={notesOverwritten}");
+
+            using (var mnPostResp = http.PostAsync(
+                server.BaseUrl + "api/dashen/match-notes",
+                new StringContent("{\"matchId\":\"m-http-1\",\"note\":\"HTTP 复盘\",\"tags\":[\"五杀\"]}", Encoding.UTF8, "application/json")).GetAwaiter().GetResult())
+            {
+                mnPostResp.EnsureSuccessStatusCode();
+            }
+            using (var mnGetDoc = JsonDocument.Parse(http.GetStringAsync(server.BaseUrl + "api/dashen/match-notes").GetAwaiter().GetResult()))
+            {
+                if (!mnGetDoc.RootElement.GetProperty("notes").TryGetProperty("m-http-1", out var httpNote) ||
+                    httpNote.GetProperty("note").GetString() != "HTTP 复盘")
+                    throw new InvalidOperationException("Wave 6 GET /api/dashen/match-notes did not return saved note.");
+            }
+            using (var mnDelResp = http.DeleteAsync(server.BaseUrl + "api/dashen/match-notes?matchId=m-http-1").GetAwaiter().GetResult())
+            {
+                mnDelResp.EnsureSuccessStatusCode();
+            }
+            store.DeleteMatchNote("m-note-keep");
+            store.DeleteMatchNote("m-note-add");
+
+            var bmDelResp = http.DeleteAsync(server.BaseUrl + $"api/dashen/bookmarks?id={Uri.EscapeDataString(bmId)}").GetAwaiter().GetResult();
+            bmDelResp.EnsureSuccessStatusCode();
+            var bmAfterDel = http.GetStringAsync(server.BaseUrl + "api/dashen/bookmarks").GetAwaiter().GetResult();
+            if (!bmAfterDel.Contains("\"bookmarks\":[]", StringComparison.Ordinal))
+                throw new InvalidOperationException($"Iteration 6 DELETE /api/dashen/bookmarks failed: {bmAfterDel}");
+
             dashenClient.TripBlocked403ForTest();
             if (!dashenClient.GetGuardState().Blocked403)
                 throw new InvalidOperationException("DashenStatsClient TripBlocked403ForTest failed.");
@@ -1358,6 +1741,268 @@ internal static class Program
                 }
                 if (!badThrew || Directory.EnumerateFiles(dlDir, "*.download").Any())
                     throw new InvalidOperationException("UpdateService.DownloadAsync invalid SHA-256 rejection or cleanup failed.");
+            }
+
+            // LocalApiServer.ReadStreamTextLimitedAsync regression test
+            const string smallJson = "{\"ok\":true}";
+            using (var smallStream = new MemoryStream(Encoding.UTF8.GetBytes(smallJson)))
+            {
+                var readText = LocalApiServer.ReadStreamTextLimitedAsync(smallStream, Encoding.UTF8, 64, CancellationToken.None)
+                    .GetAwaiter().GetResult();
+                if (readText != smallJson)
+                    throw new InvalidOperationException("LocalApiServer.ReadStreamTextLimitedAsync small stream mismatch.");
+            }
+            using (var oversizedStream = new MemoryStream(new byte[100]))
+            {
+                var threwTooLarge = false;
+                try
+                {
+                    LocalApiServer.ReadStreamTextLimitedAsync(oversizedStream, Encoding.UTF8, 64, CancellationToken.None)
+                        .GetAwaiter().GetResult();
+                }
+                catch (Exception ex) when (ex.Message.Contains("请求体超过限制"))
+                {
+                    threwTooLarge = true;
+                }
+                if (!threwTooLarge)
+                    throw new InvalidOperationException("LocalApiServer.ReadStreamTextLimitedAsync did not reject oversized stream.");
+            }
+
+            // Wave 8: DashenStatsClient.ComputeLocalAnalytics offline smoke test
+            var analyticsCacheDir = Path.Combine(tempRoot, "dashen-analytics-cache");
+            Directory.CreateDirectory(analyticsCacheDir);
+            File.WriteAllText(
+                Path.Combine(analyticsCacheDir, "v2_match_a1.json"),
+                """
+                {
+                  "matchId": "m_wave8_1",
+                  "mapName": "国王大道",
+                  "matchRet": 1,
+                  "beginTs": 1735000000,
+                  "teamBanHeroGuids": ["黑影"],
+                  "enemyBanHeroGuids": ["黑影", "末日铁拳"],
+                  "teammateList": [
+                    { "bnetId": "SELF_1001", "battleTag": "Hero#1234", "heroName": "安娜", "kills": 10, "deaths": 4, "heroDamage": 5000, "cure": 12000, "friendBnetIds": ["ALLY_2002"] },
+                    { "bnetId": "ALLY_2002", "battleTag": "Mate#5678", "heroName": "莱因哈特", "kills": 12, "deaths": 5, "heroDamage": 8000, "cure": 0, "friendBnetIds": ["SELF_1001"] }
+                  ],
+                  "enemyList": [
+                    { "bnetId": "ENEMY_3003", "battleTag": "Foe#9999", "heroName": "源氏", "kills": 8, "deaths": 7, "heroDamage": 7000, "cure": 0 }
+                  ]
+                }
+                """);
+            File.WriteAllText(
+                Path.Combine(analyticsCacheDir, "v2_match_a2.json"),
+                """
+                {
+                  "matchId": "m_wave8_2",
+                  "mapName": "伊利奥斯",
+                  "matchRet": 2,
+                  "beginTs": 1735040000,
+                  "teammateList": [
+                    { "bnetId": "OTHER_4004", "battleTag": "Other#1111", "heroName": "雾子", "kills": 6, "deaths": 6, "heroDamage": 4000, "cure": 9000 }
+                  ],
+                  "enemyList": [
+                    { "bnetId": "SELF_1001", "battleTag": "Hero#1234", "heroName": "禅雅塔", "kills": 14, "deaths": 2, "heroDamage": 9000, "cure": 8000 }
+                  ]
+                }
+                """);
+            using (var analyticsClient = new DashenStatsClient(Path.Combine(tempRoot, "dashen-analytics-data")))
+            {
+                var analytics = analyticsClient.ComputeLocalAnalytics("SELF_1001", "Hero#1234", analyticsCacheDir);
+                if (analytics.TotalCachedMatches != 2 ||
+                    analytics.SelfMatches != 2 ||
+                    analytics.Wins != 2 ||
+                    analytics.Losses != 0 ||
+                    analytics.BanEnabledMatches != 1 ||
+                    analytics.PartySizes.Count != 2 ||
+                    analytics.PartySizes[0].Label != "单排" ||
+                    analytics.PartySizes[1].Label != "双排" ||
+                    analytics.TopBannedHeroes.Count == 0 ||
+                    analytics.TopBannedHeroes[0].HeroName != "黑影" ||
+                    analytics.TopBannedHeroes[0].TotalBans != 2 ||
+                    analytics.RecentTrend.Count != 2 ||
+                    analytics.RecentTrend[0].NetDelta != 1 ||
+                    analytics.RecentTrend[1].NetDelta != 2)
+                {
+                    throw new InvalidOperationException(
+                        $"ComputeLocalAnalytics smoke test failed: total={analytics.TotalCachedMatches}, self={analytics.SelfMatches}, wins={analytics.Wins}, banMatches={analytics.BanEnabledMatches}, party={string.Join(",", analytics.PartySizes.Select(p => $"{p.Label}:{p.Games}"))}, topBan={analytics.TopBannedHeroes.FirstOrDefault()?.HeroName}, trendCount={analytics.RecentTrend.Count}, deltas={string.Join(",", analytics.RecentTrend.Select(t => t.NetDelta))}");
+                }
+
+                // Wave 10: Local record wall & cached match IDs assertions
+                if (analytics.Records.Count < 3 || analytics.Records.Any(r => r.NumericValue <= 0))
+                {
+                    throw new InvalidOperationException(
+                        $"ComputeLocalAnalytics Records smoke test failed: count={analytics.Records.Count}, values={string.Join(",", analytics.Records.Select(r => $"{r.Key}:{r.NumericValue}"))}");
+                }
+                // Wave 12: Per-map best hero SubLabel assertion
+                if (analytics.Maps.Count < 1 ||
+                    string.IsNullOrWhiteSpace(analytics.Maps[0].SubLabel) ||
+                    !analytics.Maps[0].SubLabel.Contains("胜", StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException(
+                        $"ComputeLocalAnalytics Maps SubLabel smoke test failed: count={analytics.Maps.Count}, subLabel={analytics.Maps.FirstOrDefault()?.SubLabel}");
+                }
+                var cachedIds = analyticsClient.GetCachedMatchIds(analyticsCacheDir);
+                if (cachedIds.Count != 2 ||
+                    !cachedIds.Contains("m_wave8_1", StringComparer.OrdinalIgnoreCase) ||
+                    !cachedIds.Contains("m_wave8_2", StringComparer.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        $"GetCachedMatchIds smoke test failed: [{string.Join(", ", cachedIds)}]");
+                }
+            }
+
+            // Wave 9: Pure-C# MP4 mvhd v0 duration reader offline smoke test
+            var mvhdTestPath = Path.Combine(tempRoot, "mvhd_test.mp4");
+            var mvhdBytes = new byte[40];
+            // Outer 'moov' box: size=40, type='moov'
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(mvhdBytes.AsSpan(0, 4), 40u);
+            Encoding.ASCII.GetBytes("moov").CopyTo(mvhdBytes.AsSpan(4, 4));
+            // Inner 'mvhd' v0 box: 8-byte header (size=32, type='mvhd') + 24-byte payload (offset 12 timescale=1000, offset 16 duration=12500)
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(mvhdBytes.AsSpan(8, 4), 32u);
+            Encoding.ASCII.GetBytes("mvhd").CopyTo(mvhdBytes.AsSpan(12, 4));
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(mvhdBytes.AsSpan(16 + 12, 4), 1000u);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(mvhdBytes.AsSpan(16 + 16, 4), 12500u);
+            File.WriteAllBytes(mvhdTestPath, mvhdBytes);
+            var parsedDuration = OverwatchMp4MetadataParser.TryReadDurationSeconds(mvhdTestPath);
+            if (parsedDuration != 12.5)
+                throw new InvalidOperationException($"TryReadDurationSeconds synthetic mvhd mismatch: expected 12.5, got {parsedDuration}");
+
+            var corruptMp4Path = Path.Combine(tempRoot, "corrupt.mp4");
+            File.WriteAllBytes(corruptMp4Path, new byte[10]);
+            var corruptDuration = OverwatchMp4MetadataParser.TryReadDurationSeconds(corruptMp4Path);
+            if (corruptDuration != 0)
+                throw new InvalidOperationException($"TryReadDurationSeconds corrupt file expected 0, got {corruptDuration}");
+
+            // Wave 8: FfmpegService speed normalization & filter formatting
+            if (Math.Abs(FfmpegService.NormalizeExportSpeed(double.NaN) - 1.0) > 1e-6 ||
+                Math.Abs(FfmpegService.NormalizeExportSpeed(double.PositiveInfinity) - 1.0) > 1e-6 ||
+                Math.Abs(FfmpegService.NormalizeExportSpeed(0.1) - 1.0) > 1e-6 ||
+                Math.Abs(FfmpegService.NormalizeExportSpeed(3.0) - 1.0) > 1e-6 ||
+                Math.Abs(FfmpegService.NormalizeExportSpeed(0.5) - 0.5) > 1e-6)
+            {
+                throw new InvalidOperationException("FfmpegService.NormalizeExportSpeed smoke test failed.");
+            }
+            var (vSpd, aSpd) = FfmpegService.BuildSpeedFilters(0.5);
+            if (vSpd != "setpts=2.0000*PTS" || aSpd != "atempo=0.50")
+                throw new InvalidOperationException($"FfmpegService.BuildSpeedFilters(0.5) failed: v={vSpd}, a={aSpd}");
+            var (vSpd1, aSpd1) = FfmpegService.BuildSpeedFilters(1.0);
+            if (vSpd1.Length != 0 || aSpd1.Length != 0)
+                throw new InvalidOperationException("FfmpegService.BuildSpeedFilters(1.0) should be empty.");
+
+            // Wave 8: Live GET /api/cache/thumbs & POST /api/cache/thumbs/clean
+            var thumbsTestDir = Path.Combine(tempRoot, "thumbs-api-test");
+            var thumbsStore = new MetadataStore(thumbsTestDir);
+            Directory.CreateDirectory(thumbsStore.ThumbCacheDir);
+            File.WriteAllBytes(Path.Combine(thumbsStore.ThumbCacheDir, "a1.jpg"), new byte[128]);
+            File.WriteAllBytes(Path.Combine(thumbsStore.ThumbCacheDir, "b2.tmp"), new byte[64]);
+            using (var thumbsServer = new LocalApiServer(
+                new OverwatchConfigService(),
+                thumbsStore,
+                new FfmpegService(),
+                _ => null,
+                _ => null,
+                _ => { }))
+            {
+                thumbsServer.Start();
+                using var thumbsHttp = new HttpClient { BaseAddress = new Uri(thumbsServer.BaseUrl) };
+                var infoJson = thumbsHttp.GetStringAsync("/api/cache/thumbs").GetAwaiter().GetResult();
+                using (var infoDoc = JsonDocument.Parse(infoJson))
+                {
+                    if (infoDoc.RootElement.GetProperty("count").GetInt32() != 2 ||
+                        infoDoc.RootElement.GetProperty("totalBytes").GetInt64() != 192)
+                        throw new InvalidOperationException($"GET /api/cache/thumbs unexpected payload: {infoJson}");
+                }
+                var cleanResp = thumbsHttp.PostAsync("/api/cache/thumbs/clean", null).GetAwaiter().GetResult();
+                var cleanJson = cleanResp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                using (var cleanDoc = JsonDocument.Parse(cleanJson))
+                {
+                    if (!cleanDoc.RootElement.GetProperty("ok").GetBoolean() ||
+                        cleanDoc.RootElement.GetProperty("deletedCount").GetInt32() != 2 ||
+                        cleanDoc.RootElement.GetProperty("freedBytes").GetInt64() != 192)
+                        throw new InvalidOperationException($"POST /api/cache/thumbs/clean unexpected payload: {cleanJson}");
+                }
+                var afterJson = thumbsHttp.GetStringAsync("/api/cache/thumbs").GetAwaiter().GetResult();
+                using (var afterDoc = JsonDocument.Parse(afterJson))
+                {
+                    if (afterDoc.RootElement.GetProperty("count").GetInt32() != 0)
+                        throw new InvalidOperationException($"GET /api/cache/thumbs after clean expected 0: {afterJson}");
+                }
+            }
+
+            // Wave 10: MetadataStore.RemoveVideoTag offline smoke test
+            var untagDir = Path.Combine(tempRoot, "wave10-untag-test");
+            var untagStore = new MetadataStore(untagDir);
+            if (untagStore.AddVideoTag(["clip_a.mp4", "clip_b.mp4"], "高光") != 2)
+                throw new InvalidOperationException("Wave 10 AddVideoTag expected 2 updated.");
+            if (!untagStore.GetMetadata("clip_a.mp4").Tags.Contains("高光") ||
+                !untagStore.GetMetadata("clip_b.mp4").Tags.Contains("高光"))
+                throw new InvalidOperationException("Wave 10 AddVideoTag did not persist tags.");
+            if (untagStore.RemoveVideoTag(["clip_a.mp4"], "高光") != 1)
+                throw new InvalidOperationException("Wave 10 RemoveVideoTag expected 1 updated.");
+            if (untagStore.GetMetadata("clip_a.mp4").Tags.Contains("高光") ||
+                !untagStore.GetMetadata("clip_b.mp4").Tags.Contains("高光"))
+                throw new InvalidOperationException("Wave 10 RemoveVideoTag did not selectively remove tag.");
+
+            // Wave 10: GET /api/videos/duplicates offline smoke test
+            var dupDataDir = Path.Combine(tempRoot, "wave10-dup-data");
+            var dupVideoDir = Path.Combine(tempRoot, "wave10-dup-videos");
+            Directory.CreateDirectory(dupVideoDir);
+            var dupBytesA = Enumerable.Range(0, 128).Select(i => (byte)(i & 0xFF)).ToArray();
+            var dupBytesDiff = Enumerable.Range(0, 128).Select(i => (byte)((i + 1) & 0xFF)).ToArray();
+            var uniqueBytes = Enumerable.Range(0, 200).Select(i => (byte)((i * 3) & 0xFF)).ToArray();
+            File.WriteAllBytes(Path.Combine(dupVideoDir, "tracer_26-01-01_12-00-01.mp4"), dupBytesA);
+            File.WriteAllBytes(Path.Combine(dupVideoDir, "tracer_26-01-01_12-00-02.mp4"), dupBytesA);
+            File.WriteAllBytes(Path.Combine(dupVideoDir, "tracer_26-01-01_12-00-03.mp4"), dupBytesDiff);
+            File.WriteAllBytes(Path.Combine(dupVideoDir, "tracer_26-01-01_12-00-04.mp4"), uniqueBytes);
+            var dupStore = new MetadataStore(dupDataDir);
+            dupStore.SaveSettings(new AppSettings { CustomVideoDir = dupVideoDir });
+            using (var dupServer = new LocalApiServer(
+                new OverwatchConfigService(),
+                dupStore,
+                new FfmpegService(),
+                _ => null,
+                _ => null,
+                _ => { }))
+            {
+                dupServer.Start();
+                using var dupHttp = new HttpClient { BaseAddress = new Uri(dupServer.BaseUrl) };
+                var dupJson = dupHttp.GetStringAsync("/api/videos/duplicates").GetAwaiter().GetResult();
+                using var dupDoc = JsonDocument.Parse(dupJson);
+                var dupRoot = dupDoc.RootElement;
+                if (dupRoot.GetProperty("totalScanned").GetInt32() != 4 ||
+                    dupRoot.GetProperty("duplicateGroupCount").GetInt32() != 1 ||
+                    dupRoot.GetProperty("extraFileCount").GetInt32() != 1 ||
+                    dupRoot.GetProperty("totalWastedBytes").GetInt64() != 128)
+                {
+                    throw new InvalidOperationException($"GET /api/videos/duplicates unexpected payload: {dupJson}");
+                }
+            }
+
+            // Wave 10b: Cache filename matchId extraction & speed-trim arg ordering regression tests
+            var extractedTokId = DashenStatsClient.ExtractMatchIdFromCacheFileName(
+                "v2_tok123_550e8400-e29b-41d4-a716-446655440000_a1b2c3d4.json");
+            if (extractedTokId != "550e8400-e29b-41d4-a716-446655440000")
+                throw new InvalidOperationException($"ExtractMatchIdFromCacheFileName token format failed: {extractedTokId}");
+
+            var extractedSelfId = DashenStatsClient.ExtractMatchIdFromCacheFileName(
+                "v2_self_98765_m_wave8_1_deadbeef.json");
+            if (extractedSelfId != "m_wave8_1")
+                throw new InvalidOperationException($"ExtractMatchIdFromCacheFileName self format failed: {extractedSelfId}");
+
+            var speedTrimArgs = FfmpegService.BuildFfmpegArgs(
+                "in.mp4",
+                "out.mp4",
+                new ExportRequest { Mode = "wechat", Speed = 0.5 },
+                1.0,
+                3.0);
+            var tIdx = speedTrimArgs.IndexOf("-t 2.00", StringComparison.Ordinal);
+            var iIdx = speedTrimArgs.IndexOf("-i ", StringComparison.Ordinal);
+            if (tIdx < 0 || iIdx < 0 || tIdx >= iIdx ||
+                !speedTrimArgs.Contains("setpts=2.0000*PTS", StringComparison.Ordinal) ||
+                !speedTrimArgs.Contains("atempo=0.50", StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Wave 10b BuildFfmpegArgs speed+trim failed: {speedTrimArgs}");
             }
 
             Console.WriteLine("SMOKE_TEST_PASSED");
