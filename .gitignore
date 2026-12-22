@@ -9,6 +9,9 @@ obj/
 .vscode/
 .idea/
 
+# Frontend dependencies
+frontend/node_modules/
+
 # Packaged release binaries & cached FFmpeg (do not commit large binaries)
 dist/
 release/

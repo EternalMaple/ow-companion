@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using Microsoft.VisualBasic.FileIO;
 using OwPotgManager.Models;
 
@@ -21,6 +22,30 @@ public sealed class LocalApiServer : IDisposable
         NumberHandling = JsonNumberHandling.AllowReadingFromString
     };
 
+    private const string StaticPrefix = "OwPotgManager.wwwroot.";
+    private static readonly Assembly StaticAssembly = typeof(LocalApiServer).Assembly;
+    private static readonly Dictionary<string, string> StaticResources = StaticAssembly.GetManifestResourceNames()
+        .Where(name => name.StartsWith(StaticPrefix, StringComparison.OrdinalIgnoreCase))
+        .ToDictionary(name => name, StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, string> StaticContentTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        [".html"] = "text/html; charset=utf-8",
+        [".js"] = "application/javascript; charset=utf-8",
+        [".mjs"] = "application/javascript; charset=utf-8",
+        [".css"] = "text/css; charset=utf-8",
+        [".svg"] = "image/svg+xml",
+        [".png"] = "image/png",
+        [".jpg"] = "image/jpeg",
+        [".jpeg"] = "image/jpeg",
+        [".webp"] = "image/webp",
+        [".woff2"] = "font/woff2",
+        [".json"] = "application/json; charset=utf-8",
+        [".ico"] = "image/x-icon"
+    };
+
+    private readonly FfmpegDownloader _ffmpegDownloader;
+    private readonly UpdateCoordinator _updateCoordinator;
+    private readonly bool _ownsUpdateCoordinator;
     private readonly OverwatchConfigService _owConfig;
     private readonly MetadataStore _store;
     private readonly FfmpegService _ffmpeg;
@@ -53,7 +78,8 @@ public sealed class LocalApiServer : IDisposable
         Func<DashenCredential?>? openDashenAuth = null,
         Func<CancellationToken, Task<UpdateCheckResult>>? checkForUpdate = null,
         Action<DashenPlayerWindowRequest>? openPlayerWindow = null,
-        Action<string>? copyImageToClipboard = null)
+        Action<string>? copyImageToClipboard = null,
+        UpdateCoordinator? updateCoordinator = null)
     {
         _owConfig = owConfig;
         _store = store;
@@ -66,6 +92,9 @@ public sealed class LocalApiServer : IDisposable
         _dashenClient = dashenClient ?? new DashenStatsClient();
         _openDashenAuth = openDashenAuth ?? (() => null);
         _checkForUpdate = checkForUpdate;
+        _ffmpegDownloader = new FfmpegDownloader(customMirrorProvider: () => _store.GetSettings().GitHubMirrorUrl);
+        _ownsUpdateCoordinator = updateCoordinator == null;
+        _updateCoordinator = updateCoordinator ?? new UpdateCoordinator(store);
         _openPlayerWindow = openPlayerWindow;
         _copyImageToClipboard = copyImageToClipboard;
 
@@ -119,16 +148,25 @@ public sealed class LocalApiServer : IDisposable
             var path = req.Url?.AbsolutePath ?? "/";
             var method = req.HttpMethod.ToUpperInvariant();
 
-            if (method == "GET" && path == "/favicon.ico")
+            if (method == "GET")
             {
-                res.StatusCode = 204;
-                return;
-            }
-
-            if (method == "GET" && (path == "/" || path == "/index.html" || path == "/style.css" || path == "/app.js"))
-            {
-                await ServeEmbeddedStaticAsync(path == "/" ? "/index.html" : path, res, ct);
-                return;
+                var staticPath = Uri.UnescapeDataString(path);
+                var rawPath = Uri.UnescapeDataString(req.RawUrl?.Split('?', 2)[0] ?? path);
+                if (IsStaticPath(staticPath) || IsStaticPath(rawPath))
+                {
+                    // 检查 HttpListener 规范化之前的请求路径。
+                    if (rawPath.Contains("..", StringComparison.Ordinal) || rawPath.Contains('\\') ||
+                        staticPath.Contains("..", StringComparison.Ordinal) || staticPath.Contains('\\'))
+                    {
+                        res.StatusCode = 400;
+                        return;
+                    }
+                    if (IsStaticPath(staticPath))
+                    {
+                        await ServeEmbeddedStaticAsync(staticPath == "/" ? "/index.html" : staticPath, res, ct);
+                        return;
+                    }
+                }
             }
 
             if ((method == "GET" || method == "HEAD") && path == "/media/video")
@@ -189,6 +227,15 @@ public sealed class LocalApiServer : IDisposable
 
     private async Task HandleApiAsync(string method, string path, HttpListenerRequest req, HttpListenerResponse res, CancellationToken ct)
     {
+        if (method == "POST" &&
+            (path.StartsWith("/api/update/", StringComparison.Ordinal) || path.StartsWith("/api/ffmpeg/", StringComparison.Ordinal)) &&
+            req.Headers["Origin"] is { } origin &&
+            !string.Equals(origin, BaseUrl.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))
+        {
+            await WriteJsonAsync(res, 403, new { error = "请求来源无效。" }, ct);
+            return;
+        }
+
         switch (method, path)
         {
             case ("GET", "/api/status"):
@@ -220,64 +267,69 @@ public sealed class LocalApiServer : IDisposable
                 await WriteJsonAsync(res, 200, response, ct);
                 break;
             }
+            case ("GET", "/api/update/state"):
+                await WriteJsonAsync(res, 200, _updateCoordinator.GetState(), ct);
+                break;
             case ("POST", "/api/update/check"):
             {
-                if (_checkForUpdate != null)
-                {
-                    var checkResult = await _checkForUpdate(ct);
-                    await WriteJsonAsync(res, 200, checkResult, ct);
-                    return;
-                }
-
-                using var updateSvc = new UpdateService();
-                var currentVersion = updateSvc.GetCurrentVersion();
-                var edition = updateSvc.Edition;
-                UpdateCheckResult fallbackResult;
-                try
-                {
-                    var update = await updateSvc.CheckLatestAsync(ct);
-                    fallbackResult = update == null
-                        ? new UpdateCheckResult
-                        {
-                            Ok = true,
-                            HasUpdate = false,
-                            CurrentVersion = currentVersion,
-                            Edition = edition,
-                            LatestVersion = currentVersion,
-                            Message = $"当前已是最新版本（v{currentVersion} · {edition}）"
-                        }
-                        : new UpdateCheckResult
-                        {
-                            Ok = true,
-                            HasUpdate = true,
-                            CurrentVersion = update.CurrentVersion,
-                            Edition = update.Edition,
-                            LatestVersion = update.Version,
-                            TagName = update.TagName,
-                            Message = $"发现新版本 {update.TagName}。"
-                        };
-                }
-                catch (OperationCanceledException)
-                {
-                    fallbackResult = new UpdateCheckResult
+                var result = _checkForUpdate != null
+                    ? await _checkForUpdate(ct)
+                    : await _updateCoordinator.CheckAsync(silent: false, ct);
+                await WriteJsonAsync(res, 200, result, ct);
+                break;
+            }
+            case ("POST", "/api/update/download"):
+                await WriteJsonAsync(res, 200, _updateCoordinator.StartDownload(), ct);
+                break;
+            case ("POST", "/api/update/cancel"):
+                await WriteJsonAsync(res, 200, _updateCoordinator.CancelDownload(), ct);
+                break;
+            case ("POST", "/api/update/install"):
+                if (!await _updateCoordinator.InstallAndRestart(async () =>
                     {
-                        Ok = false,
-                        CurrentVersion = currentVersion,
-                        Edition = edition,
-                        Message = "已取消检查更新。"
-                    };
-                }
-                catch (Exception ex)
+                        await WriteJsonAsync(res, 200, new { ok = true }, ct);
+                        res.Close();
+                    }))
                 {
-                    fallbackResult = new UpdateCheckResult
-                    {
-                        Ok = false,
-                        CurrentVersion = currentVersion,
-                        Edition = edition,
-                        Message = $"检查更新失败：{ex.Message}"
-                    };
+                    var error = _updateCoordinator.GetState().Error;
+                    await WriteJsonAsync(res, 400, new { error = string.IsNullOrEmpty(error) ? "更新尚未就绪。" : error }, ct);
                 }
-                await WriteJsonAsync(res, 200, fallbackResult, ct);
+                break;
+            case ("POST", "/api/update/ignore"):
+            {
+                var body = await ReadJsonAsync<IgnoreVersionRequest>(req, ct);
+                if (body?.Version == null)
+                {
+                    await WriteJsonAsync(res, 400, new { error = "缺少更新版本。" }, ct);
+                    break;
+                }
+                await WriteJsonAsync(res, 200, _updateCoordinator.IgnoreVersion(body.Version), ct);
+                break;
+            }
+            case ("GET", "/api/ffmpeg/download-status"):
+                await WriteJsonAsync(res, 200, WithFfmpegResolution(_ffmpegDownloader.GetStatus(), ResolveFfmpeg()), ct);
+                break;
+            case ("POST", "/api/ffmpeg/download"):
+            {
+                var body = req.HasEntityBody ? await ReadJsonAsync<DownloadFfmpegRequest>(req, ct) : null;
+                var resolution = ResolveFfmpeg();
+                var (status, _) = _ffmpegDownloader.StartDownload(resolution, body?.Force == true);
+                await WriteJsonAsync(res, 200, WithFfmpegResolution(status, resolution), ct);
+                break;
+            }
+            case ("POST", "/api/ffmpeg/download/cancel"):
+                await WriteJsonAsync(res, 200, WithFfmpegResolution(_ffmpegDownloader.CancelDownload(), ResolveFfmpeg()), ct);
+                break;
+            case ("POST", "/api/ffmpeg/dismiss-prompt"):
+            {
+                var body = await ReadJsonAsync<DismissFfmpegPromptRequest>(req, ct);
+                if (body?.Dismissed is not bool dismissed)
+                {
+                    await WriteJsonAsync(res, 400, new { error = "缺少 FFmpeg 提示设置。" }, ct);
+                    break;
+                }
+                _store.UpdateSettings(settings => settings.DismissFfmpegPrompt = dismissed);
+                await WriteJsonAsync(res, 200, new { ok = true, dismissed }, ct);
                 break;
             }
             case ("GET", "/api/videos"):
@@ -698,8 +750,7 @@ public sealed class LocalApiServer : IDisposable
                 var result = _owConfig.MigrateVideos(settings, body);
                 if (result.Success && !string.IsNullOrWhiteSpace(settings.CustomVideoDir))
                 {
-                    settings.CustomVideoDir = result.TargetDir;
-                    _store.SaveSettings(settings);
+                    _store.UpdateSettings(current => current.CustomVideoDir = result.TargetDir);
                 }
                 await WriteJsonAsync(res, result.Success ? 200 : 400, result, ct);
                 break;
@@ -712,7 +763,13 @@ public sealed class LocalApiServer : IDisposable
                     await WriteJsonAsync(res, 400, new { error = "设置格式错误" }, ct);
                     return;
                 }
-                _store.SaveSettings(body);
+                if (!GitHubMirror.TryNormalizeCustomMirror(body.GitHubMirrorUrl, out var normalizedMirror, out var mirrorError))
+                {
+                    await WriteJsonAsync(res, 400, new { error = mirrorError }, ct);
+                    return;
+                }
+                body.GitHubMirrorUrl = normalizedMirror;
+                _store.SaveGeneralSettings(body);
                 await WriteJsonAsync(res, 200, new { ok = true }, ct);
                 break;
             }
@@ -1598,26 +1655,40 @@ public sealed class LocalApiServer : IDisposable
         }
     }
 
+    private FfmpegResolution ResolveFfmpeg() => FfmpegService.ResolveFfmpegPath(_store.GetSettings().CustomFfmpegPath);
+
+    private static FfmpegDownloadStatus WithFfmpegResolution(FfmpegDownloadStatus status, FfmpegResolution resolution) =>
+        status with { Available = resolution.Available, Path = resolution.Path, Source = resolution.Source };
+
+    private sealed record IgnoreVersionRequest(string? Version);
+    private sealed record DownloadFfmpegRequest(bool Force = false);
+    private sealed record DismissFfmpegPromptRequest(bool? Dismissed);
+
+    private static bool IsStaticPath(string path) =>
+        !path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase) &&
+        !path.StartsWith("/media/", StringComparison.OrdinalIgnoreCase) &&
+        (path == "/" || path.StartsWith("/assets/", StringComparison.OrdinalIgnoreCase) ||
+         StaticContentTypes.ContainsKey(Path.GetExtension(path)));
+
     private static async Task ServeEmbeddedStaticAsync(string path, HttpListenerResponse res, CancellationToken ct)
     {
-        var fileName = path.TrimStart('/');
-        var resourceName = $"OwPotgManager.wwwroot.{fileName}";
-        var asm = Assembly.GetExecutingAssembly();
-        await using var stream = asm.GetManifestResourceStream(resourceName);
+        var name = StaticPrefix + path.TrimStart('/').Replace('/', '.');
+        await using var stream = StaticResources.TryGetValue(name, out var resourceName)
+            ? StaticAssembly.GetManifestResourceStream(resourceName)
+            : null;
         if (stream == null)
         {
-            res.StatusCode = 404;
+            res.StatusCode = path.Equals("/favicon.ico", StringComparison.OrdinalIgnoreCase) ? 204 : 404;
             return;
         }
 
         res.StatusCode = 200;
-        res.ContentType = Path.GetExtension(fileName).ToLowerInvariant() switch
+        res.ContentType = StaticContentTypes.GetValueOrDefault(Path.GetExtension(path), "application/octet-stream");
+        if (path.StartsWith("/assets/", StringComparison.OrdinalIgnoreCase) &&
+            Regex.IsMatch(Path.GetFileName(path), @"-[A-Za-z0-9_-]{8,}\.[^.]+$"))
         {
-            ".html" => "text/html; charset=utf-8",
-            ".css" => "text/css; charset=utf-8",
-            ".js" => "application/javascript; charset=utf-8",
-            _ => "application/octet-stream"
-        };
+            res.Headers["Cache-Control"] = "public, max-age=31536000, immutable";
+        }
         res.ContentLength64 = stream.Length;
         await stream.CopyToAsync(res.OutputStream, ct);
     }
@@ -1694,6 +1765,8 @@ public sealed class LocalApiServer : IDisposable
     public void Dispose()
     {
         _cts.Cancel();
+        _ffmpegDownloader.Dispose();
+        if (_ownsUpdateCoordinator) _updateCoordinator.Stop();
         try { _listener.Stop(); } catch { }
         try { _listener.Close(); } catch { }
         if (_ownsDashenClient) _dashenClient.Dispose();

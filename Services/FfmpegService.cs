@@ -58,7 +58,13 @@ public sealed partial class FfmpegService
     [GeneratedRegex(@"black_start:([0-9.]+)\s+black_end:([0-9.]+)")]
     private static partial Regex BlackDetectRegex();
 
-    public static FfmpegResolution ResolveFfmpegPath(string? customPath)
+    public static string GetManagedFfmpegDir() => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OwPotgManager", "ffmpeg");
+
+    public static string GetManagedFfmpegPath(string? managedDirOverride = null) =>
+        Path.Combine(managedDirOverride ?? GetManagedFfmpegDir(), "ffmpeg.exe");
+
+    public static FfmpegResolution ResolveFfmpegPath(string? customPath, string? managedDirOverride = null)
     {
         var baseDir = AppContext.BaseDirectory;
         var bundledCandidates = new[]
@@ -76,6 +82,10 @@ public sealed partial class FfmpegService
         var extracted = EnsureEmbeddedFfmpegExtracted();
         if (!string.IsNullOrWhiteSpace(extracted))
             return new FfmpegResolution(true, extracted, "bundled");
+
+        var managed = new FileInfo(GetManagedFfmpegPath(managedDirOverride));
+        if (managed.Exists && managed.Length > 0)
+            return new FfmpegResolution(true, managed.FullName, "managed");
 
         if (!string.IsNullOrWhiteSpace(customPath) && File.Exists(customPath))
             return new FfmpegResolution(true, Path.GetFullPath(customPath), "custom");

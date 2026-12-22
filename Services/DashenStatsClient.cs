@@ -170,7 +170,7 @@ public sealed class DashenStatsClient : IDisposable
     public static string NormalizeGameMode(string? gameMode)
     {
         var m = (gameMode ?? string.Empty).Trim().ToLowerInvariant();
-        if (m is "leisure" or "quick" or "quickplay" or "qp" or "快速" or "快速游戏")
+        if (m is "leisure" or "quick" or "quickplay" or "qp" or "leisureopen" or "quickopen" or "快速" or "快速游戏")
             return "leisure";
         return "sport";
     }
@@ -1525,20 +1525,22 @@ public sealed class DashenStatsClient : IDisposable
     {
         if (countEl.ValueKind != JsonValueKind.Object) return;
 
-        // 1. QueueSummaries (preset, open, v6) & backward-compatible Summary
+        // 6v6 开放职责优先使用新版数据，旧赛季沿用开放职责数据。
         if (TryGetProp(countEl, "presetsSummaryData", out var psd) && psd.ValueKind == JsonValueKind.Object)
             overview.QueueSummaries["preset"] = ParseSeasonSummary(psd, "preset");
-        if (TryGetProp(countEl, "openSummaryData", out var osd) && osd.ValueKind == JsonValueKind.Object)
+
+        var open = TryGetProp(countEl, "v6SummaryData", out var v6d) && v6d.ValueKind == JsonValueKind.Object
+            ? ParseSeasonSummary(v6d, "open")
+            : null;
+        if (open is { MatchSum: > 0 })
+            overview.QueueSummaries["open"] = open;
+        else if (TryGetProp(countEl, "openSummaryData", out var osd) && osd.ValueKind == JsonValueKind.Object)
             overview.QueueSummaries["open"] = ParseSeasonSummary(osd, "open");
-        if (TryGetProp(countEl, "v6SummaryData", out var v6d) && v6d.ValueKind == JsonValueKind.Object)
-            overview.QueueSummaries["v6"] = ParseSeasonSummary(v6d, "v6");
 
         if (overview.QueueSummaries.TryGetValue("preset", out var presetSum))
             overview.Summary = presetSum;
         else if (overview.QueueSummaries.TryGetValue("open", out var openSum))
             overview.Summary = openSum;
-        else if (overview.QueueSummaries.TryGetValue("v6", out var v6Sum))
-            overview.Summary = v6Sum;
 
         // 2. RecentForm (recentMatchCount)
         if (TryGetProp(countEl, "recentMatchCount", out var rmc) && rmc.ValueKind == JsonValueKind.Object)
@@ -1635,7 +1637,7 @@ public sealed class DashenStatsClient : IDisposable
         foreach (var (listKey, queueType) in new[]
                  {
                      ("presetsHeroUseSummaryList", "preset"),
-                     ("v6HeroUseSummaryList", "v6"),
+                     ("v6HeroUseSummaryList", "open"),
                      ("openHeroUseSummaryList", "open"),
                      ("presetsHeroList", "preset"),
                      ("openHeroList", "open"),
@@ -2276,7 +2278,7 @@ public sealed class DashenStatsClient : IDisposable
         if (s == "972777519512029265" || low.Contains("support") || low.Contains("healer") || low.Contains("支援") || low.Contains("辅助"))
             return ("support", "支援", 2);
         if (low.Contains("open") || low.Contains("开放") || low.Contains("自由"))
-            return ("open", "开放职责", 3);
+            return ("open", "6v6 开放职责", 3);
         return (low, s, 99);
     }
 
@@ -2296,9 +2298,10 @@ public sealed class DashenStatsClient : IDisposable
         return rawMode.Trim().ToLowerInvariant() switch
         {
             "sportpreset" => "竞技 · 预设职责",
-            "sportopen" => "竞技 · 开放职责",
+            "sportopen" => "竞技 · 6v6 开放职责",
             "leisurepreset" or "quickpreset" => "快速 · 预设职责",
-            "leisureopen" or "quickopen" => "快速 · 开放职责",
+            "leisureopen" or "quickopen" => "快速 · 6v6 开放职责",
+            "open_queue" or "open" => "6v6 开放职责",
             "sportfight" => "角斗竞技",
             "quickfight" or "leisurefight" => "角斗快速",
             _ => GameModeToZh(fallbackNormMode)
@@ -2331,7 +2334,7 @@ public sealed class DashenStatsClient : IDisposable
             "it_ranked" => "竞技模式",
             "it_quick" => "快速模式",
             "role_queue" or "role_lock" or "role" => "职责预设",
-            "open_queue" or "open" => "开放职责",
+            "open_queue" or "open" => "6v6 开放职责",
             _ => t
         };
     }

@@ -17,6 +17,24 @@ Remove-Item (Join-Path $distDir 'OwPotgManager-Full') -Recurse -Force -ErrorActi
 Remove-Item (Join-Path $distDir 'OwPotgManager-Lite.exe') -Force -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $distDir 'OwPotgManager-Full.exe') -Force -ErrorAction SilentlyContinue
 
+Write-Host "=== 0. 构建前端 (React + Vite + Tailwind v4 -> wwwroot/) ===" -ForegroundColor Cyan
+$frontendDir = Join-Path $root 'frontend'
+Push-Location $frontendDir
+try {
+    if (-not (Test-Path (Join-Path $frontendDir 'node_modules'))) {
+        if (Test-Path (Join-Path $frontendDir 'package-lock.json')) {
+            npm ci --no-audit --no-fund
+        } else {
+            npm install --no-audit --no-fund
+        }
+        if ($LASTEXITCODE -ne 0) { throw "Frontend npm install failed." }
+    }
+    npm run build
+    if ($LASTEXITCODE -ne 0) { throw "Frontend build failed." }
+} finally {
+    Pop-Location
+}
+
 Write-Host "=== 1. 构建单文件轻量版 守望先锋小助手 (OWCompanion-Lite.exe) ===" -ForegroundColor Cyan
 if (Test-Path $pubLiteDir) { Remove-Item $pubLiteDir -Recurse -Force }
 Remove-Item (Join-Path $root 'bin\Release') -Recurse -Force -ErrorAction SilentlyContinue

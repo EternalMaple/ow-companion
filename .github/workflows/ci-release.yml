@@ -26,21 +26,25 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
 
-      - name: Frontend syntax & DOM ID check
+      - name: Frontend typecheck & Vite build
         shell: pwsh
         run: |
-          node --check wwwroot/app.js
-          if ($LASTEXITCODE -ne 0) { throw "node --check failed" }
-          $js = Get-Content wwwroot/app.js -Raw
-          $html = Get-Content wwwroot/index.html -Raw
-          $htmlIds = [regex]::Matches($html, '\sid="([^"]+)"') | ForEach-Object { $_.Groups[1].Value }
-          $dups = $htmlIds | Group-Object | Where-Object { $_.Count -gt 1 }
-          if ($dups) { throw ("Duplicate HTML IDs: " + ($dups.Name -join ', ')) }
-          $jsIds = [regex]::Matches($js, '(?:document\.getElementById|\$\()\s*[''"]([^''"]+)[''"]\)?') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique
-          $missing = $jsIds | Where-Object { $_ -notin $htmlIds -and $js -notmatch ('id="' + [regex]::Escape($_) + '"') -and $js -notmatch ('id=''' + [regex]::Escape($_) + '''') }
-          if ($missing) { throw ("Missing DOM IDs: " + ($missing -join ', ')) }
+          Push-Location frontend
+          try {
+            npm ci --no-audit --no-fund
+            if ($LASTEXITCODE -ne 0) { throw "npm ci failed" }
+            npm run build
+            if ($LASTEXITCODE -ne 0) { throw "frontend build failed" }
+          } finally {
+            Pop-Location
+          }
+          if (-not (Test-Path wwwroot/index.html)) { throw "Missing wwwroot/index.html after Vite build" }
+          $jsAssets = Get-ChildItem wwwroot/assets -Filter '*.js' -ErrorAction SilentlyContinue
+          if (-not $jsAssets) { throw "Missing bundled JS assets in wwwroot/assets" }
 
       - name: Build Release & run smoke test
         shell: pwsh
@@ -93,6 +97,23 @@ jobs:
           }
           Set-Content -Path .\dist\RELEASE_NOTES.md -Value $text -Encoding utf8NoBOM
 
+          $version = $tag.TrimStart('v', 'V')
+          $assetsMap = [ordered]@{}
+          foreach ($file in (Get-ChildItem .\dist\OWCompanion-*.exe)) {
+            $hash = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $assetsMap[$file.Name] = [ordered]@{
+              sha256 = $hash
+              size = [int64]$file.Length
+            }
+          }
+          $manifest = [ordered]@{
+            tagName = $tag
+            version = $version
+            releaseNotes = $text
+            assets = $assetsMap
+          }
+          $manifest | ConvertTo-Json -Depth 5 | Set-Content -Path .\dist\latest.json -Encoding utf8NoBOM
+
       - name: Upload GitHub Release assets
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
@@ -101,5 +122,6 @@ jobs:
             dist/OWCompanion-Lite.exe
             dist/OWCompanion-Full.exe
             dist/SHA256SUMS.txt
+            dist/latest.json
           body_path: dist/RELEASE_NOTES.md
           generate_release_notes: true

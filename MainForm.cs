@@ -1,6 +1,4 @@
 using System.Collections.Specialized;
-using System.Diagnostics;
-using System.Globalization;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 using OwPotgManager.Models;
@@ -18,7 +16,7 @@ public sealed class MainForm : Form
     private readonly DashenStatsClient _dashenClient = new();
     private readonly LocalApiServer _server;
     private readonly CancellationTokenSource _updateCts = new();
-    private bool _updateFlowRunning;
+    private readonly UpdateCoordinator _updateCoordinator;
     private CoreWebView2Environment? _webViewEnv;
     private PlayerStatsWindow? _playerStatsWindow;
 
@@ -33,6 +31,7 @@ public sealed class MainForm : Form
 
         Controls.Add(_webView);
 
+        _updateCoordinator = new UpdateCoordinator(_store, () => BeginInvoke((Action)Close));
         _server = new LocalApiServer(
             _owConfig,
             _store,
@@ -43,9 +42,9 @@ public sealed class MainForm : Form
             _dashenStore,
             _dashenClient,
             OpenDashenAuthOnUiThread,
-            CheckForUpdateManuallyAsync,
-            OpenPlayerWindowOnUiThread,
-            CopyImageToClipboardOnUiThread);
+            openPlayerWindow: OpenPlayerWindowOnUiThread,
+            copyImageToClipboard: CopyImageToClipboardOnUiThread,
+            updateCoordinator: _updateCoordinator);
 
         Load += OnFormLoad;
         FormClosing += OnFormClosing;
@@ -88,6 +87,7 @@ public sealed class MainForm : Form
     private void OnFormClosing(object? sender, FormClosingEventArgs e)
     {
         _updateCts.Cancel();
+        _updateCoordinator.Stop();
         try
         {
             if (_playerStatsWindow is { IsDisposed: false })
@@ -106,173 +106,14 @@ public sealed class MainForm : Form
 
     private async Task CheckForUpdateAsync()
     {
-        UpdateInfo? update;
+        var ct = _updateCts.Token;
         try
         {
-            await Task.Delay(TimeSpan.FromSeconds(2), _updateCts.Token);
-            var service = new UpdateService();
-            update = await service.CheckLatestAsync(_updateCts.Token);
-            if (update == null || !IsHandleCreated || IsDisposed)
-                return;
+            await Task.Delay(TimeSpan.FromSeconds(2), ct);
+            await _updateCoordinator.CheckAsync(silent: true, ct);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            return;
-        }
-        catch (Exception)
-        {
-            return;
-        }
-
-        await RunUpdateFlowAsync(update);
-    }
-
-    private async Task<UpdateCheckResult> CheckForUpdateManuallyAsync(CancellationToken ct)
-    {
-        using var service = new UpdateService();
-        var currentVersion = service.GetCurrentVersion();
-        var edition = service.Edition;
-
-        if (Volatile.Read(ref _updateFlowRunning))
-        {
-            return new UpdateCheckResult
-            {
-                Ok = true,
-                HasUpdate = true,
-                CurrentVersion = currentVersion,
-                Edition = edition,
-                Message = "更新窗口已打开或正在下载更新。"
-            };
-        }
-
-        try
-        {
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _updateCts.Token);
-            var update = await service.CheckLatestAsync(linkedCts.Token);
-            if (update == null)
-            {
-                return new UpdateCheckResult
-                {
-                    Ok = true,
-                    HasUpdate = false,
-                    CurrentVersion = currentVersion,
-                    Edition = edition,
-                    LatestVersion = currentVersion,
-                    Message = $"当前已是最新版本（v{currentVersion} · {edition}）"
-                };
-            }
-
-            if (Volatile.Read(ref _updateFlowRunning))
-            {
-                return new UpdateCheckResult
-                {
-                    Ok = true,
-                    HasUpdate = true,
-                    CurrentVersion = update.CurrentVersion,
-                    Edition = update.Edition,
-                    LatestVersion = update.Version,
-                    TagName = update.TagName,
-                    Message = "更新窗口已打开或正在下载更新。"
-                };
-            }
-
-            if (IsHandleCreated && !IsDisposed)
-                BeginInvoke(() => _ = RunUpdateFlowAsync(update));
-
-            return new UpdateCheckResult
-            {
-                Ok = true,
-                HasUpdate = true,
-                CurrentVersion = update.CurrentVersion,
-                Edition = update.Edition,
-                LatestVersion = update.Version,
-                TagName = update.TagName,
-                Message = $"发现新版本 {update.TagName}，已打开更新提示窗口。"
-            };
-        }
-        catch (OperationCanceledException)
-        {
-            return new UpdateCheckResult
-            {
-                Ok = false,
-                CurrentVersion = currentVersion,
-                Edition = edition,
-                Message = "已取消检查更新。"
-            };
-        }
-        catch (Exception ex)
-        {
-            return new UpdateCheckResult
-            {
-                Ok = false,
-                CurrentVersion = currentVersion,
-                Edition = edition,
-                Message = $"检查更新失败：{ex.Message}"
-            };
-        }
-    }
-
-    private async Task RunUpdateFlowAsync(UpdateInfo update)
-    {
-        if (Volatile.Read(ref _updateFlowRunning) || !IsHandleCreated || IsDisposed)
-            return;
-
-        Volatile.Write(ref _updateFlowRunning, true);
-        try
-        {
-            using (var prompt = new UpdatePromptForm(update))
-            {
-                if (prompt.ShowDialog(this) != DialogResult.OK)
-                    return;
-            }
-
-            using var downloadCts = CancellationTokenSource.CreateLinkedTokenSource(_updateCts.Token);
-            using var progressDialog = new UpdatePromptForm(update, downloading: true, downloadCts: downloadCts);
-            progressDialog.Show(this);
-            var service = new UpdateService();
-            var progress = new Progress<double>(value => progressDialog.SetProgress(value));
-            string downloadedPath;
-            try
-            {
-                downloadedPath = await service.DownloadAsync(update, progress, downloadCts.Token);
-            }
-            finally
-            {
-                progressDialog.CloseWithoutCancel();
-            }
-            var currentPath = Environment.ProcessPath;
-            if (string.IsNullOrWhiteSpace(currentPath) || !File.Exists(currentPath))
-                throw new InvalidOperationException("无法定位当前程序文件。");
-
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = downloadedPath,
-                UseShellExecute = true,
-                WorkingDirectory = Path.GetDirectoryName(downloadedPath)
-            };
-            startInfo.ArgumentList.Add("--apply-update");
-            startInfo.ArgumentList.Add("--pid");
-            startInfo.ArgumentList.Add(Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
-            startInfo.ArgumentList.Add("--source");
-            startInfo.ArgumentList.Add(downloadedPath);
-            startInfo.ArgumentList.Add("--target");
-            startInfo.ArgumentList.Add(currentPath);
-            startInfo.ArgumentList.Add("--launch-target");
-            startInfo.ArgumentList.Add(currentPath);
-            Process.Start(startInfo);
-            Close();
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (Exception ex)
-        {
-            if (!_updateCts.IsCancellationRequested && !IsDisposed)
-                MessageBox.Show(this, $"更新失败：{ex.Message}", "更新失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        }
-        finally
-        {
-            Volatile.Write(ref _updateFlowRunning, false);
         }
     }
 

@@ -7,6 +7,9 @@ namespace OwPotgManager.Models;
 public sealed class AppSettings
 {
     public string CustomVideoDir { get; set; } = string.Empty;
+    public bool DismissFfmpegPrompt { get; set; } = false;
+    public string IgnoredUpdateVersion { get; set; } = string.Empty;
+    public string GitHubMirrorUrl { get; set; } = string.Empty;
     public string CustomFfmpegPath { get; set; } = string.Empty;
     public string DefaultExportDir { get; set; } = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
     public string NamingTemplate { get; set; } = "{hero}_{date}_{alias}";
@@ -95,10 +98,51 @@ public sealed record UpdateInfo(
     string CurrentVersion,
     string Edition);
 
+public sealed record FfmpegDownloadStatus
+{
+    public string State { get; init; } = "idle";
+    public double ProgressPercent { get; init; }
+    public long DownloadedBytes { get; init; }
+    public long TotalBytes { get; init; }
+    public double SpeedBytesPerSec { get; init; }
+    public string SourceLabel { get; init; } = string.Empty;
+    public string Message { get; init; } = string.Empty;
+    public string InstalledPath { get; init; } = string.Empty;
+    public string Error { get; init; } = string.Empty;
+    public bool Available { get; init; }
+    public string Path { get; init; } = string.Empty;
+    public string Source { get; init; } = "none";
+}
+
+public sealed record UpdateStateResponse
+{
+    public string Status { get; init; } = "idle";
+    public string CurrentVersion { get; init; } = string.Empty;
+    public string Edition { get; init; } = string.Empty;
+    public string LatestVersion { get; init; } = string.Empty;
+    public string TagName { get; init; } = string.Empty;
+    public string ReleaseNotes { get; init; } = string.Empty;
+    public string AssetName { get; init; } = string.Empty;
+    public long AssetSize { get; init; }
+    public double ProgressPercent { get; init; }
+    public long DownloadedBytes { get; init; }
+    public long TotalBytes { get; init; }
+    public double SpeedBytesPerSec { get; init; }
+    public string SourceLabel { get; init; } = string.Empty;
+    public string Message { get; init; } = string.Empty;
+    public string Error { get; init; } = string.Empty;
+    public string IgnoredVersion { get; init; } = string.Empty;
+    public bool IsIgnored { get; init; }
+}
+
 public sealed class UpdateCheckResult
 {
     public bool Ok { get; set; }
     public bool HasUpdate { get; set; }
+    public string ReleaseNotes { get; set; } = string.Empty;
+    public string AssetName { get; set; } = string.Empty;
+    public long AssetSize { get; set; }
+    public UpdateStateResponse? State { get; set; }
     public string CurrentVersion { get; set; } = string.Empty;
     public string Edition { get; set; } = string.Empty;
     public string LatestVersion { get; set; } = string.Empty;

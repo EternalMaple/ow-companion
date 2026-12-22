@@ -1,4 +1,7 @@
+using System.IO.Compression;
+using System.Net;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
@@ -430,10 +433,10 @@ internal static class Program
                 {
                     Ok = true,
                     HasUpdate = false,
-                    CurrentVersion = "1.4.0",
+                    CurrentVersion = "1.5.0",
                     Edition = "Lite",
-                    LatestVersion = "1.4.0",
-                    Message = "当前已是最新版本（v1.4.0 · Lite）"
+                    LatestVersion = "1.5.0",
+                    Message = "当前已是最新版本（v1.5.0 · Lite）"
                 }),
                 openPlayerWindow: req => capturedPlayerWindow = req);
             server.Start();
@@ -456,7 +459,7 @@ internal static class Program
                 var statusRoot = statusDoc.RootElement;
                 var appVersion = statusRoot.GetProperty("appVersion").GetString();
                 var appEdition = statusRoot.GetProperty("appEdition").GetString();
-                if (appVersion != "1.4.0" || appEdition is not ("Lite" or "Full"))
+                if (appVersion != "1.5.0" || appEdition is not ("Lite" or "Full"))
                     throw new InvalidOperationException($"Unexpected appVersion/appEdition in /api/status: {appVersion} / {appEdition}");
             }
 
@@ -470,10 +473,12 @@ internal static class Program
                 var uRoot = updateCheckDoc.RootElement;
                 if (!uRoot.GetProperty("ok").GetBoolean() ||
                     uRoot.GetProperty("hasUpdate").GetBoolean() ||
-                    uRoot.GetProperty("currentVersion").GetString() != "1.4.0" ||
-                    uRoot.GetProperty("message").GetString() != "当前已是最新版本（v1.4.0 · Lite）")
+                    uRoot.GetProperty("currentVersion").GetString() != "1.5.0" ||
+                    uRoot.GetProperty("message").GetString() != "当前已是最新版本（v1.5.0 · Lite）")
                     throw new InvalidOperationException($"POST /api/update/check response unexpected: {updateCheckJson}");
             }
+
+            CheckUpgradeApi(http, server.BaseUrl, store, Path.Combine(tempRoot, "AppData"));
 
             using (var library = JsonDocument.Parse(http.GetStringAsync(server.BaseUrl + "api/status?includeVideos=true").GetAwaiter().GetResult()))
             {
@@ -1009,10 +1014,9 @@ internal static class Program
                     !ovI1.SocialStats.TryGetValue("like", out var likeCnt) || likeCnt != 25)
                     throw new InvalidOperationException("Iteration 1 Overview enrichments (Summary/RecentForm/FrequentHeroes/ProvinceRanks/SocialStats) failed.");
 
-                if (ovI1.HeroStats.Count != 3 ||
+                if (ovI1.HeroStats.Count != 2 ||
                     !ovI1.HeroStats.Any(h => h.QueueType == "preset") ||
-                    !ovI1.HeroStats.Any(h => h.QueueType == "open") ||
-                    !ovI1.HeroStats.Any(h => h.QueueType == "v6"))
+                    !ovI1.HeroStats.Any(h => h.QueueType == "open" && h.Games == 2))
                     throw new InvalidOperationException($"Iteration 1 multi-queue HeroStats retention failed: count={ovI1.HeroStats.Count}");
 
                 var presetTracer = ovI1.HeroStats.First(h => h.QueueType == "preset");
@@ -1312,7 +1316,7 @@ internal static class Program
                 capturedPlayerWindow.BattleTag != "Win#123" || capturedPlayerWindow.Season != "24")
                 throw new InvalidOperationException("Iteration 4 POST /api/dashen/open-player-window callback capture failed.");
 
-            // Iteration 5: TitleIconUrl, gameAction honor fields, QueueSummaries (preset/open/v6),
+            // Iteration 5: TitleIconUrl, gameAction honor fields, QueueSummaries (preset/open),
             // RoleRanks ave/frequentHeroNames, HeroStats FinalHits GUID 603482350067646507,
             // MatchDetail EndorsedCount & SelfHeroSwaps per-hero statMap
             const string iter5CardJson = "{\"code\":0,\"data\":{\"battleTag\":\"Iter5#1\",\"title\":\"传奇\",\"titleIcon\":\"https://img.example/title.png\",\"gameTime\":\"100.5\"}}";
@@ -1327,12 +1331,27 @@ internal static class Program
                     ov5.HonorReceived != 42 || ov5.HonorSent != 19 || ov5.ReportedCount != 1 || ov5.HonorComment != "值得信赖的队友")
                     throw new InvalidOperationException("Iteration 5 TitleIconUrl or gameAction honor fields failed.");
 
-                if (ov5.QueueSummaries.Count != 3 ||
+                if (ov5.QueueSummaries.Count != 2 ||
                     !ov5.QueueSummaries.ContainsKey("preset") || ov5.QueueSummaries["preset"].MatchSum != 30 ||
-                    !ov5.QueueSummaries.ContainsKey("open") || ov5.QueueSummaries["open"].MatchSum != 12 ||
-                    !ov5.QueueSummaries.ContainsKey("v6") || ov5.QueueSummaries["v6"].MatchSum != 8 ||
+                    !ov5.QueueSummaries.TryGetValue("open", out var openSummary) || openSummary.MatchSum != 8 ||
+                    openSummary.QueueSource != "open" ||
                     ov5.Summary == null || ov5.Summary.QueueSource != "preset")
-                    throw new InvalidOperationException("Iteration 5 QueueSummaries (preset/open/v6) parsing failed.");
+                    throw new InvalidOperationException("Iteration 5 QueueSummaries (preset/open) parsing failed.");
+
+                foreach (var summaryJson in new[]
+                         {
+                             """{"code":0,"data":{"openSummaryData":{"matchSum":12}}}""",
+                             """{"code":0,"data":{"openSummaryData":{"matchSum":12},"v6SummaryData":{"matchSum":0}}}"""
+                         })
+                {
+                    using var legacy = JsonDocument.Parse(summaryJson);
+                    var overview = DashenStatsClient.ParsePlayerOverview(
+                        "Iter5#1", "c-i5", "sport", "", i5CardDoc.RootElement, legacy.RootElement, null);
+                    if (overview.QueueSummaries.Count != 1 ||
+                        !overview.QueueSummaries.TryGetValue("open", out var legacySummary) ||
+                        legacySummary.MatchSum != 12 || overview.Summary?.QueueSource != "open")
+                        throw new InvalidOperationException("Legacy open summary fallback failed.");
+                }
 
                 if (ov5.RoleRanks.Count != 1 ||
                     Math.Abs(ov5.RoleRanks[0].AveKill - 19.4) > 0.01 ||
@@ -1713,7 +1732,7 @@ internal static class Program
                 throw new InvalidOperationException($"CleanupUpdatesDir failed: removed={removedUpdatesCount}");
 
             // Real DownloadAsync -> SHA-256 verify -> File.Move regression test (catches open-stream lock bugs)
-            var dlPayload = Encoding.UTF8.GetBytes("FAKE_OWCOMPANION_EXE_PAYLOAD_V131");
+            var dlPayload = Encoding.UTF8.GetBytes("MZ_FAKE_OWCOMPANION_EXE_PAYLOAD_V131");
             var dlSha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(dlPayload)).ToLowerInvariant();
             var dlDir = Path.Combine(tempRoot, "updates-download-test");
             using (var dlHandler = new MockDashenHttpHandler((req, _) => (System.Net.HttpStatusCode.OK, Encoding.UTF8.GetString(dlPayload))))
@@ -1723,7 +1742,7 @@ internal static class Program
                     "v1.3.1", "1.3.1", "notes", "OWCompanion-Lite.exe",
                     new Uri("https://example.invalid/OWCompanion-Lite.exe"),
                     $"sha256:{dlSha256}", dlPayload.Length, "1.3.0", "Lite");
-                var dlPath = dlSvc.DownloadAsync(goodUpdate, null, CancellationToken.None).GetAwaiter().GetResult();
+                var dlPath = dlSvc.DownloadAsync(goodUpdate, (IProgress<double>?)null, CancellationToken.None).GetAwaiter().GetResult();
                 if (!File.Exists(dlPath) ||
                     !File.ReadAllBytes(dlPath).SequenceEqual(dlPayload) ||
                     Directory.EnumerateFiles(dlDir, "*.download").Any())
@@ -1733,7 +1752,7 @@ internal static class Program
                 var badThrew = false;
                 try
                 {
-                    dlSvc.DownloadAsync(badUpdate, null, CancellationToken.None).GetAwaiter().GetResult();
+                    dlSvc.DownloadAsync(badUpdate, (IProgress<double>?)null, CancellationToken.None).GetAwaiter().GetResult();
                 }
                 catch (InvalidDataException)
                 {
@@ -1742,6 +1761,8 @@ internal static class Program
                 if (!badThrew || Directory.EnumerateFiles(dlDir, "*.download").Any())
                     throw new InvalidOperationException("UpdateService.DownloadAsync invalid SHA-256 rejection or cleanup failed.");
             }
+
+            CheckFfmpegDownload(tempRoot);
 
             // LocalApiServer.ReadStreamTextLimitedAsync regression test
             const string smallJson = "{\"ok\":true}";
@@ -2011,6 +2032,245 @@ internal static class Program
         finally
         {
             try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    private static void CheckUpgradeApi(HttpClient http, string baseUrl, MetadataStore store, string dataDir)
+    {
+        using var state = JsonDocument.Parse(http.GetStringAsync(baseUrl + "api/update/state").GetAwaiter().GetResult());
+        if (state.RootElement.GetProperty("status").GetString() != "idle" ||
+            state.RootElement.GetProperty("currentVersion").GetString() != "1.5.0")
+            throw new InvalidOperationException("GET /api/update/state failed.");
+
+        using var ignore = http.PostAsJsonAsync(baseUrl + "api/update/ignore", new { version = "9.9.9" }).GetAwaiter().GetResult();
+        ignore.EnsureSuccessStatusCode();
+        using var ignored = JsonDocument.Parse(ignore.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+        if (ignored.RootElement.GetProperty("ignoredVersion").GetString() != "9.9.9" ||
+            store.GetSettings().IgnoredUpdateVersion != "9.9.9")
+            throw new InvalidOperationException("POST /api/update/ignore failed.");
+
+        using var install = http.PostAsync(baseUrl + "api/update/install", null).GetAwaiter().GetResult();
+        if (install.StatusCode != HttpStatusCode.BadRequest)
+            throw new InvalidOperationException("POST /api/update/install accepted an unready update.");
+
+        using var dismiss = http.PostAsJsonAsync(baseUrl + "api/ffmpeg/dismiss-prompt", new { dismissed = true }).GetAwaiter().GetResult();
+        dismiss.EnsureSuccessStatusCode();
+        using var dismissed = JsonDocument.Parse(dismiss.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+        if (!dismissed.RootElement.GetProperty("dismissed").GetBoolean() || !store.GetSettings().DismissFfmpegPrompt)
+            throw new InvalidOperationException("POST /api/ffmpeg/dismiss-prompt failed.");
+
+        var persisted = new MetadataStore(dataDir).GetSettings();
+        if (!persisted.DismissFfmpegPrompt || persisted.IgnoredUpdateVersion != "9.9.9")
+            throw new InvalidOperationException("Update and FFmpeg preferences were not persisted.");
+
+        using var status = JsonDocument.Parse(
+            http.GetStringAsync(baseUrl + "api/ffmpeg/download-status").GetAwaiter().GetResult());
+        var expected = FfmpegService.ResolveFfmpegPath(store.GetSettings().CustomFfmpegPath);
+        if (status.RootElement.GetProperty("state").GetString() != "idle" ||
+            status.RootElement.GetProperty("source").GetString() != expected.Source ||
+            status.RootElement.GetProperty("available").GetBoolean() != expected.Available)
+            throw new InvalidOperationException("GET /api/ffmpeg/download-status failed.");
+
+        // 校验设置接口对 GitHub 加速镜像 URL 的校验与持久化
+        var badMirrorSettings = store.GetSettings();
+        badMirrorSettings.GitHubMirrorUrl = "javascript:alert(1)";
+        using var badMirrorResp = http.PostAsJsonAsync(baseUrl + "api/settings", badMirrorSettings).GetAwaiter().GetResult();
+        if (badMirrorResp.StatusCode != HttpStatusCode.BadRequest)
+            throw new InvalidOperationException("POST /api/settings should reject non-HTTPS GitHubMirrorUrl.");
+
+        var goodMirrorSettings = store.GetSettings();
+        goodMirrorSettings.GitHubMirrorUrl = "https://gh-proxy.org";
+        using var goodMirrorResp = http.PostAsJsonAsync(baseUrl + "api/settings", goodMirrorSettings).GetAwaiter().GetResult();
+        goodMirrorResp.EnsureSuccessStatusCode();
+        if (new MetadataStore(dataDir).GetSettings().GitHubMirrorUrl != "https://gh-proxy.org/")
+            throw new InvalidOperationException("GitHubMirrorUrl normalization/persistence failed.");
+    }
+
+    private static void CheckFfmpegDownload(string tempRoot)
+    {
+        byte[] executable = [(byte)'M', (byte)'Z', 1, 2, 3];
+        byte[] gzip = MakeGzip(executable);
+        var checksum = Convert.ToHexString(SHA256.HashData(gzip)) + "  ffmpeg.exe.gz\n" +
+                       Convert.ToHexString(SHA256.HashData(executable)) + " *ffmpeg.exe\n";
+        byte[] brokenGzip = MakeGzip([1, 2, 3]);
+        using var zipBytes = new MemoryStream();
+        using (var zip = new ZipArchive(zipBytes, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            using (var entry = zip.CreateEntry("ffmpeg/bin/ffmpeg.exe").Open()) entry.Write(executable);
+            using (var entry = zip.CreateEntry("ffmpeg/bin/ffprobe.exe").Open()) entry.Write(executable);
+        }
+
+        Run("primary", url => url.EndsWith("ffmpeg.exe.gz")
+            ? Ok(gzip)
+            : url.EndsWith("SHA256SUMS.txt") ? Ok(Encoding.UTF8.GetBytes(checksum)) : Missing(), true);
+        Run("zip-fallback", url => url.Contains("gyan.dev") ? Ok(zipBytes.ToArray()) : Missing(), true);
+        Run("invalid-mz", url => url.EndsWith("ffmpeg.exe.gz") ? Ok(brokenGzip) : Missing(), false);
+        Run("invalid-digest", url => url.EndsWith("ffmpeg.exe.gz") ? Ok(gzip) :
+            url.EndsWith("SHA256SUMS.txt") ? Ok(Encoding.UTF8.GetBytes(new string('0', 64) + "  ffmpeg.exe.gz")) : Missing(), false);
+
+        void Run(string name, Func<string, HttpResponseMessage> respond, bool shouldInstall)
+        {
+            var folder = Path.Combine(tempRoot, "ffmpeg-" + name);
+            using var downloader = new FfmpegDownloader(folder, new MockFfmpegHttpHandler(respond));
+            var (_, completion) = downloader.StartDownload(new FfmpegResolution(false, string.Empty, "none"));
+            completion.GetAwaiter().GetResult();
+            var status = downloader.GetStatus();
+            var path = FfmpegService.GetManagedFfmpegPath(folder);
+            if (!shouldInstall)
+            {
+                if (status.State != "failed" || Directory.EnumerateFiles(folder).Any())
+                    throw new InvalidOperationException($"FFmpeg {name} should have failed and cleaned up.");
+                return;
+            }
+
+            if (status.State != "completed" || status.InstalledPath != path ||
+                !File.ReadAllBytes(path).SequenceEqual(executable) || Directory.EnumerateFiles(folder).Count() != 1)
+                throw new InvalidOperationException($"FFmpeg {name} installation failed: {status.Error}");
+
+            var resolution = FfmpegService.ResolveFfmpegPath(null, folder);
+            // Full 版应优先找到随附文件，Lite 版应找到刚安装的文件。
+            if (!resolution.Available || (resolution.Source != "bundled" &&
+                (resolution.Source != "managed" || resolution.Path != path)))
+                throw new InvalidOperationException("Managed FFmpeg resolution failed.");
+        }
+
+        // UpdateService 403 rate-limit -> GitHub web redirect + SHA256SUMS + CHANGELOG fallback regression test
+        var fakeHash = new string('a', 64);
+        using (var fbSvc = new UpdateService(Path.Combine(tempRoot, "update-403-fb"), new MockFfmpegHttpHandler(url =>
+        {
+            if (url.Contains("api.github.com", StringComparison.OrdinalIgnoreCase))
+                return new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = new StringContent("rate limit exceeded") };
+            if (url.EndsWith("/releases/latest", StringComparison.OrdinalIgnoreCase))
+            {
+                var redir = new HttpResponseMessage(HttpStatusCode.Found);
+                redir.Headers.Location = new Uri($"https://github.com/{UpdateService.Repository}/releases/tag/v9.9.9");
+                return redir;
+            }
+            if (url.EndsWith("/SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase))
+                return Ok(Encoding.UTF8.GetBytes($"{fakeHash} *OWCompanion-Lite.exe\n{fakeHash} *OWCompanion-Full.exe\n"));
+            if (url.EndsWith("/CHANGELOG.md", StringComparison.OrdinalIgnoreCase))
+                return Ok(Encoding.UTF8.GetBytes("## v9.9.9\n### 新增\n- 无 API 限流降级更新检测\n\n## v1.4.0\n- 旧版本\n"));
+            if (url.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                var h = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([]) };
+                h.Content.Headers.ContentLength = 2_600_000;
+                return h;
+            }
+            return Missing();
+        })))
+        {
+            var fbInfo = fbSvc.CheckLatestAsync(CancellationToken.None).GetAwaiter().GetResult();
+            if (fbInfo == null ||
+                fbInfo.TagName != "v9.9.9" ||
+                fbInfo.Version != "9.9.9" ||
+                fbInfo.AssetDigest != $"sha256:{fakeHash}" ||
+                !fbInfo.Body.Contains("无 API 限流降级更新检测", StringComparison.Ordinal) ||
+                fbInfo.AssetSize != 2_600_000)
+            {
+                throw new InvalidOperationException($"UpdateService 403 web fallback smoke test failed: {fbInfo}");
+            }
+        }
+
+        // GitHubMirror 规范化与候选顺序校验
+        if (GitHubMirror.TryNormalizeCustomMirror("http://evil.example.com/", out _, out _))
+            throw new InvalidOperationException("GitHubMirror should reject non-HTTPS remote mirror.");
+        if (!GitHubMirror.TryNormalizeCustomMirror("https://my-mirror.example.com", out var normMirror, out _) ||
+            normMirror != "https://my-mirror.example.com/")
+            throw new InvalidOperationException($"GitHubMirror normalize failed: {normMirror}");
+        var customCandidates = GitHubMirror.BuildCandidates("https://github.com/a/b", normMirror);
+        if (customCandidates[0].Label != "自定义镜像" || customCandidates[1].Label != "GitHub 直连")
+            throw new InvalidOperationException("GitHubMirror custom candidate order mismatch.");
+        var nonGhCandidates = GitHubMirror.BuildCandidates("https://www.gyan.dev/ffmpeg/test.zip", normMirror);
+        if (nonGhCandidates.Count != 1 || nonGhCandidates[0].IsMirror)
+            throw new InvalidOperationException("GitHubMirror should not wrap non-GitHub URLs.");
+
+        // 模拟无 VPN：直连 GitHub 全部失败，通过内置加速镜像拉取 latest.json，且下载时拦截被篡改的镜像 1 并自动切至镜像 2 校验落盘
+        byte[] validUpdateExe = [(byte)'M', (byte)'Z', 0x90, 0x00, 0x03, 0x00, 0x11, 0x22];
+        byte[] tamperedExe = [(byte)'M', (byte)'Z', 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        var validExeHash = Convert.ToHexString(SHA256.HashData(validUpdateExe)).ToLowerInvariant();
+        var latestManifestJson =
+            $$"""
+            {
+              "tagName": "v9.9.8",
+              "version": "9.9.8",
+              "releaseNotes": "### 新增\n- 国内镜像自动回退测试",
+              "assets": {
+                "OWCompanion-Lite.exe": { "sha256": "{{validExeHash}}", "size": {{validUpdateExe.Length}} },
+                "OWCompanion-Full.exe": { "sha256": "{{validExeHash}}", "size": {{validUpdateExe.Length}} }
+              }
+            }
+            """;
+        using (var mirrorSvc = new UpdateService(Path.Combine(tempRoot, "update-mirror-fb"), new MockFfmpegHttpHandler(url =>
+        {
+            if (url.StartsWith("https://api.github.com/", StringComparison.OrdinalIgnoreCase) ||
+                url.StartsWith("https://github.com/", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new HttpRequestException("simulated direct GitHub blocked");
+            }
+            if (url.StartsWith("https://edgeone.gh-proxy.org/", StringComparison.OrdinalIgnoreCase))
+            {
+                if (url.EndsWith("/latest.json", StringComparison.OrdinalIgnoreCase))
+                    return Ok(Encoding.UTF8.GetBytes(latestManifestJson));
+                if (url.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                    return Ok(tamperedExe); // 模拟被篡改镜像，必须被 SHA-256 拦截
+            }
+            if (url.StartsWith("https://gh-proxy.org/", StringComparison.OrdinalIgnoreCase) &&
+                url.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                return Ok(validUpdateExe);
+            }
+            return Missing();
+        })))
+        {
+            var mirrorInfo = mirrorSvc.CheckLatestAsync(CancellationToken.None).GetAwaiter().GetResult();
+            if (mirrorInfo == null || mirrorInfo.TagName != "v9.9.8" ||
+                !mirrorInfo.Body.Contains("国内镜像自动回退测试", StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("UpdateService mirror latest.json fallback failed.");
+            }
+
+            var seenSources = new List<string>();
+            var downloadedPath = mirrorSvc.DownloadAsync(
+                mirrorInfo,
+                new Progress<UpdateDownloadProgress>(p =>
+                {
+                    if (!string.IsNullOrEmpty(p.SourceLabel)) lock (seenSources) seenSources.Add(p.SourceLabel);
+                }),
+                CancellationToken.None).GetAwaiter().GetResult();
+            if (!File.Exists(downloadedPath) || !File.ReadAllBytes(downloadedPath).SequenceEqual(validUpdateExe))
+                throw new InvalidOperationException("UpdateService mirror download + tamper fallback failed.");
+        }
+
+        // FFmpeg 下载器在 GitHub 直连失败时自动回退国内镜像
+        Run("mirror-fallback", url =>
+        {
+            if (url.StartsWith("https://github.com/", StringComparison.OrdinalIgnoreCase))
+                throw new HttpRequestException("simulated direct GitHub blocked");
+            if (url.StartsWith("https://gh-proxy.org/", StringComparison.OrdinalIgnoreCase))
+            {
+                if (url.EndsWith("ffmpeg.exe.gz", StringComparison.OrdinalIgnoreCase)) return Ok(gzip);
+                if (url.EndsWith("SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase)) return Ok(Encoding.UTF8.GetBytes(checksum));
+            }
+            return Missing();
+        }, true);
+
+        static HttpResponseMessage Ok(byte[] bytes) => new(HttpStatusCode.OK) { Content = new ByteArrayContent(bytes) };
+        static HttpResponseMessage Missing() => new(HttpStatusCode.NotFound);
+
+        static byte[] MakeGzip(byte[] bytes)
+        {
+            using var memory = new MemoryStream();
+            using (var gzip = new GZipStream(memory, CompressionMode.Compress, leaveOpen: true)) gzip.Write(bytes);
+            return memory.ToArray();
+        }
+    }
+
+    private sealed class MockFfmpegHttpHandler(Func<string, HttpResponseMessage> respond) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(respond(request.RequestUri!.AbsoluteUri));
         }
     }
 

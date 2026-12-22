@@ -59,6 +59,9 @@ public sealed class MetadataStore
             {
                 CustomVideoDir = _settings.CustomVideoDir,
                 CustomFfmpegPath = _settings.CustomFfmpegPath,
+                DismissFfmpegPrompt = _settings.DismissFfmpegPrompt,
+                IgnoredUpdateVersion = _settings.IgnoredUpdateVersion ?? string.Empty,
+                GitHubMirrorUrl = _settings.GitHubMirrorUrl?.Trim() ?? string.Empty,
                 DefaultExportDir = string.IsNullOrWhiteSpace(_settings.DefaultExportDir)
                     ? Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)
                     : _settings.DefaultExportDir,
@@ -83,6 +86,26 @@ public sealed class MetadataStore
         {
             SaveJson(_settingsPath, updated);
             _settings = updated;
+        }
+    }
+
+    public void SaveGeneralSettings(AppSettings settings)
+    {
+        lock (_lock)
+        {
+            settings.DismissFfmpegPrompt = _settings.DismissFfmpegPrompt;
+            settings.IgnoredUpdateVersion = _settings.IgnoredUpdateVersion;
+            SaveSettings(settings);
+        }
+    }
+
+    public void UpdateSettings(Action<AppSettings> update)
+    {
+        lock (_lock)
+        {
+            var settings = GetSettings();
+            update(settings);
+            SaveSettings(settings);
         }
     }
 
