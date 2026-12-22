@@ -489,6 +489,7 @@ public sealed class DashenResolvedRankDto
 {
     public string RankText { get; set; } = string.Empty;
     public string RankSeason { get; set; } = string.Empty;
+    public string RankRoleName { get; set; } = string.Empty;
     public bool IsRanked { get; set; }
 }
 
@@ -712,6 +713,7 @@ public sealed class DashenMatchPlayerDto
     public string RoleName { get; set; } = string.Empty;
     public string RankText { get; set; } = "未定级";
     public string RankSeason { get; set; } = string.Empty;
+    public string RankRoleName { get; set; } = string.Empty;
     public bool IsRanked { get; set; }
     public int Kills { get; set; }
     public int Deaths { get; set; }
@@ -1058,4 +1060,62 @@ public sealed class DashenLocalAnalyticsResponse
     public List<DashenLocalTrendPointDto> RecentTrend { get; set; } = new();
     public List<DashenLocalRecordDto> Records { get; set; } = new();
     public string Notice { get; set; } = string.Empty;
+}
+
+public sealed class DashenSeasonRanksRequest
+{
+    public string BattleTag { get; set; } = string.Empty;
+    public string CustomerToken { get; set; } = string.Empty;
+    public string BnetId { get; set; } = string.Empty;
+    public bool Self { get; set; }
+    public List<string>? Seasons { get; set; }
+    public bool Refresh { get; set; }
+    public bool CacheOnly { get; set; }
+}
+
+public sealed class DashenSeasonRoleRankDto
+{
+    public string RoleKey { get; set; } = string.Empty;
+    public string RoleName { get; set; } = string.Empty;
+    public string CurrentRank { get; set; } = "未定级";
+    public string PeakRank { get; set; } = "无";
+    public bool IsRanked { get; set; }
+    public int Games { get; set; }
+    public int Wins { get; set; }
+    public int Losses { get; set; }
+    public double WinRate { get; set; }
+    public double Kda { get; set; }
+}
+
+public sealed class DashenSeasonRankItemDto
+{
+    public string Season { get; set; } = string.Empty;
+    public bool HasData { get; set; }
+    public bool FromCache { get; set; }
+    public int TotalGames { get; set; }
+    public int TotalWins { get; set; }
+    public double WinRate { get; set; }
+    public List<DashenSeasonRoleRankDto> Roles { get; set; } = new();
+}
+
+public sealed class DashenCareerPeakRankDto
+{
+    public string RoleKey { get; set; } = string.Empty;
+    public string RoleName { get; set; } = string.Empty;
+    public string PeakRank { get; set; } = string.Empty;
+    public string PeakSeason { get; set; } = string.Empty;
+}
+
+public sealed class DashenSeasonRanksResponse
+{
+    public string BattleTag { get; set; } = string.Empty;
+    public string CustomerToken { get; set; } = string.Empty;
+    public string BnetId { get; set; } = string.Empty;
+    public int CacheHits { get; set; }
+    public int FetchedCount { get; set; }
+    public int RemainingCount { get; set; }
+    public bool AbortedByRateLimit { get; set; }
+    public string Notice { get; set; } = string.Empty;
+    public List<DashenCareerPeakRankDto> CareerPeaks { get; set; } = new();
+    public List<DashenSeasonRankItemDto> Seasons { get; set; } = new();
 }

@@ -25,9 +25,15 @@ public sealed class DashenStatsClient : IDisposable
     private const string RefererUrl = "https://act.ds.163.com/";
     private const string UserAgent =
         "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.0.0 Safari/537.36 app/df_client dfVersion/100111";
-    private static readonly TimeSpan MinInterval = TimeSpan.FromMilliseconds(250);
+    private static readonly TimeSpan MinInterval = TimeSpan.FromMilliseconds(400);
+    private static readonly TimeSpan BatchThrottleDelay = TimeSpan.FromMilliseconds(350);
+    private const int Blocked403CooldownSeconds = 90;
     private static readonly TimeSpan MemoryCacheTtl = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan RankCacheTtl = TimeSpan.FromHours(24);
+    private static readonly TimeSpan CurrentSeasonHistoryCacheTtl = TimeSpan.FromHours(6);
+    private static readonly string[] AllCnSeasons = ["26", "25", "24", "23", "22", "21", "20", "19", "18", "17", "16", "15"];
+    private static readonly string[] MatchRankProbeSeasons = [string.Empty, "25", "24", "23"];
+    private static readonly ConcurrentDictionary<string, string> DynamicHeroIcons = new(StringComparer.OrdinalIgnoreCase);
 
     private static readonly HashSet<string> UnrankedSentinels = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -48,14 +54,30 @@ public sealed class DashenStatsClient : IDisposable
         public bool HasAnyRank => Roles.Count > 0;
     }
 
+    private sealed class CachedSeasonRankSnapshot
+    {
+        public string Season { get; set; } = string.Empty;
+        public bool HasData { get; set; }
+        public int TotalGames { get; set; }
+        public int TotalWins { get; set; }
+        public double WinRate { get; set; }
+        public List<DashenSeasonRoleRankDto> Roles { get; set; } = new();
+        public DateTime UpdatedUtc { get; set; } = DateTime.UtcNow;
+    }
+
     private readonly HttpClient _http;
+    private readonly bool _isCustomHandler;
     private readonly string _matchCacheDir;
     private readonly string _rankCachePath;
+    private readonly string _seasonRankCachePath;
     private readonly object _rankCacheLock = new();
     private Dictionary<string, CachedPlayerRankEntry> _rankCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _seasonRankCacheLock = new();
+    private Dictionary<string, Dictionary<string, CachedSeasonRankSnapshot>> _seasonRankCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly ConcurrentDictionary<string, string> _customerTokenCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _selfCustomerTokenCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string> _knownBattleTagTokens = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, (DateTime ExpiresUtc, DashenPlayerOverview Value)> _playerCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, (DateTime ExpiresUtc, DashenFriendsResponse Value)> _friendsCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, (DateTime ExpiresUtc, DashenMatchDetailResponse Value)> _matchDetailCache = new(StringComparer.Ordinal);
@@ -81,8 +103,11 @@ public sealed class DashenStatsClient : IDisposable
         _matchCacheDir = Path.Combine(dataDir, "dashen-match-cache");
         Directory.CreateDirectory(_matchCacheDir);
         _rankCachePath = Path.Combine(dataDir, "dashen-rank-cache.json");
+        _seasonRankCachePath = Path.Combine(dataDir, "dashen-season-ranks-cache.json");
         LoadRankCacheFromDisk();
+        LoadSeasonRankCacheFromDisk();
 
+        _isCustomHandler = customHandler != null;
         _http = customHandler != null ? new HttpClient(customHandler) : new HttpClient();
         _http.Timeout = TimeSpan.FromSeconds(15);
     }
@@ -92,10 +117,24 @@ public sealed class DashenStatsClient : IDisposable
         lock (_guardLock)
         {
             var now = DateTime.UtcNow;
+            if (_retryAfterUtc != DateTime.MinValue && _retryAfterUtc <= now)
+            {
+                _blocked403 = false;
+                _retryAfterUtc = DateTime.MinValue;
+            }
             var rem = _retryAfterUtc > now
                 ? (int)Math.Ceiling((_retryAfterUtc - now).TotalSeconds)
                 : 0;
             return (_blocked403, rem);
+        }
+    }
+
+    public void ResetGuardCooldown()
+    {
+        lock (_guardLock)
+        {
+            _blocked403 = false;
+            _retryAfterUtc = DateTime.MinValue;
         }
     }
 
@@ -108,7 +147,8 @@ public sealed class DashenStatsClient : IDisposable
                   + _heroBillboardCache.Count
                   + _provinceRankCache.Count
                   + _customerTokenCache.Count
-                  + _selfCustomerTokenCache.Count;
+                  + _selfCustomerTokenCache.Count
+                  + _knownBattleTagTokens.Count;
 
         _playerCache.Clear();
         _friendsCache.Clear();
@@ -118,8 +158,9 @@ public sealed class DashenStatsClient : IDisposable
         _provinceRankCache.Clear();
         _customerTokenCache.Clear();
         _selfCustomerTokenCache.Clear();
+        _knownBattleTagTokens.Clear();
 
-        var disk = ClearRankCache();
+        var disk = ClearRankCache() + ClearSeasonRankCache();
         if (Directory.Exists(_matchCacheDir))
         {
             foreach (var fi in new DirectoryInfo(_matchCacheDir).EnumerateFiles("v2_*.json"))
@@ -150,13 +191,19 @@ public sealed class DashenStatsClient : IDisposable
         _provinceRankCache.Clear();
         _heroBillboardCache.Clear();
         _customerTokenCache.Clear();
+        _knownBattleTagTokens.Clear();
         ClearRankCache();
+        ClearSeasonRankCache();
         InvalidateEncounterIndex();
     }
 
     public void TripBlocked403ForTest()
     {
-        lock (_guardLock) _blocked403 = true;
+        lock (_guardLock)
+        {
+            _blocked403 = true;
+            _retryAfterUtc = DateTime.UtcNow.AddSeconds(Blocked403CooldownSeconds);
+        }
     }
 
     public string? TryGetCachedSelfCustomerToken(string? roleId)
@@ -226,13 +273,24 @@ public sealed class DashenStatsClient : IDisposable
                 var tokenKey = $"{cred.RoleId}|{btag}";
                 if (!_customerTokenCache.TryGetValue(tokenKey, out customerToken!) || string.IsNullOrWhiteSpace(customerToken))
                 {
-                    using var searchDoc = await SearchBnetAccountAsync(cred, btag, ct);
-                    lastSearchRoot = searchDoc.RootElement.Clone();
-                    customerToken = ExtractCustomerToken(searchDoc.RootElement, btag);
-                    if (!string.IsNullOrWhiteSpace(customerToken))
+                    var localHit = TryResolveTokenFromLocalIndex(btag);
+                    if (!string.IsNullOrWhiteSpace(localHit))
                     {
+                        customerToken = localHit;
                         _customerTokenCache[tokenKey] = customerToken;
                         if (isSelf) _selfCustomerTokenCache[cred.RoleId] = customerToken;
+                    }
+                    else
+                    {
+                        using var searchDoc = await SearchBnetAccountAsync(cred, btag, ct);
+                        lastSearchRoot = searchDoc.RootElement.Clone();
+                        customerToken = ExtractCustomerToken(searchDoc.RootElement, btag);
+                        if (!string.IsNullOrWhiteSpace(customerToken))
+                        {
+                            _customerTokenCache[tokenKey] = customerToken;
+                            RegisterKnownBattleTagToken(btag, customerToken);
+                            if (isSelf) _selfCustomerTokenCache[cred.RoleId] = customerToken;
+                        }
                     }
                 }
             }
@@ -363,6 +421,9 @@ public sealed class DashenStatsClient : IDisposable
                 cred, overview, customerToken, mode, req.Refresh, useAccountEndpoint: false, ct);
         }
 
+        if (!string.IsNullOrWhiteSpace(overview.BattleTag) && !string.IsNullOrWhiteSpace(overview.CustomerToken))
+            RegisterKnownBattleTagToken(overview.BattleTag, overview.CustomerToken);
+
         _playerCache[cacheKey] = (DateTime.UtcNow.Add(MemoryCacheTtl), overview);
         return overview;
     }
@@ -411,6 +472,7 @@ public sealed class DashenStatsClient : IDisposable
                 using var cachedDoc = JsonDocument.Parse(cachedJson);
                 var parsedCached = ParseMatchDetail(matchId, cachedDoc.RootElement, mode, cleanToken);
                 HarvestSelfCustomerToken(cred.RoleId, parsedCached, allowIsSelfFlag: useOwnAccount);
+                HarvestMatchKnownTokens(parsedCached);
                 HarvestMatchDetailRanks(parsedCached);
                 ApplyCachedRanksToMatchDetail(parsedCached);
                 _matchDetailCache[memKey] = (DateTime.UtcNow.Add(MemoryCacheTtl), parsedCached);
@@ -443,6 +505,7 @@ public sealed class DashenStatsClient : IDisposable
         using var parsedDoc = JsonDocument.Parse(rawJson);
         var parsed = ParseMatchDetail(matchId, parsedDoc.RootElement, mode, cleanToken);
         HarvestSelfCustomerToken(cred.RoleId, parsed, allowIsSelfFlag: useOwnAccount);
+        HarvestMatchKnownTokens(parsed);
         HarvestMatchDetailRanks(parsed);
         ApplyCachedRanksToMatchDetail(parsed);
         _matchDetailCache[memKey] = (DateTime.UtcNow.Add(MemoryCacheTtl), parsed);
@@ -929,22 +992,33 @@ public sealed class DashenStatsClient : IDisposable
             DateTime retryAfterUtc;
             lock (_guardLock)
             {
+                if (_retryAfterUtc != DateTime.MinValue && _retryAfterUtc <= now)
+                {
+                    _blocked403 = false;
+                    _retryAfterUtc = DateTime.MinValue;
+                }
                 blocked403 = _blocked403;
                 retryAfterUtc = _retryAfterUtc;
             }
 
             if (blocked403)
-                throw new DashenApiException("网易大神接口已触发风控限制 (403)，本次运行已暂停请求以保护账号。", 403);
+            {
+                var rem = retryAfterUtc > now
+                    ? Math.Max(1, (int)Math.Ceiling((retryAfterUtc - now).TotalSeconds))
+                    : Blocked403CooldownSeconds;
+                throw new DashenApiException($"网易大神接口触发 403 风控保护，自动冷却剩余 {rem} 秒（可稍后重试或手动解除）。", 403);
+            }
 
             if (retryAfterUtc > now)
             {
-                var rem = (int)Math.Ceiling((retryAfterUtc - now).TotalSeconds);
+                var rem = Math.Max(1, (int)Math.Ceiling((retryAfterUtc - now).TotalSeconds));
                 throw new DashenApiException($"请求过于频繁 (429)，请在 {rem} 秒后重试。", 429);
             }
 
+            var minGap = _isCustomHandler ? TimeSpan.FromMilliseconds(5) : MinInterval;
             var elapsed = now - _lastFinishedUtc;
-            if (elapsed < MinInterval)
-                await Task.Delay(MinInterval - elapsed, ct);
+            if (elapsed < minGap)
+                await Task.Delay(minGap - elapsed, ct);
 
             using var req = reqFactory();
             ApplyRequiredHeaders(req, cred);
@@ -954,8 +1028,13 @@ public sealed class DashenStatsClient : IDisposable
 
             if (resp.StatusCode == HttpStatusCode.Forbidden)
             {
-                lock (_guardLock) _blocked403 = true;
-                throw new DashenApiException("网易大神返回 403 风控限制，已锁定请求（不自动重试）。", 403);
+                var sec = Math.Max(Blocked403CooldownSeconds, ParseRetryAfterSeconds(resp.Headers.RetryAfter));
+                lock (_guardLock)
+                {
+                    _blocked403 = true;
+                    _retryAfterUtc = DateTime.UtcNow.AddSeconds(sec);
+                }
+                throw new DashenApiException($"网易大神返回 403 风控限制，已启动 {sec} 秒自动保护冷却（不自动重试）。", 403);
             }
             if (resp.StatusCode == HttpStatusCode.TooManyRequests)
             {
@@ -1029,8 +1108,13 @@ public sealed class DashenStatsClient : IDisposable
             var msg = GetStr(root, "msg", "message", "errmsg") ?? $"接口错误码 {code}";
             if (code == 403)
             {
-                lock (_guardLock) _blocked403 = true;
-                throw new DashenApiException($"网易大神风控拦截 (403)：{msg}", 403);
+                var sec = Math.Max(Blocked403CooldownSeconds, ParseRetryAfterSeconds(retryHeader));
+                lock (_guardLock)
+                {
+                    _blocked403 = true;
+                    _retryAfterUtc = DateTime.UtcNow.AddSeconds(sec);
+                }
+                throw new DashenApiException($"网易大神风控拦截 (403)：{msg}（自动冷却 {sec} 秒）", 403);
             }
             if (code == 429)
             {
@@ -1819,12 +1903,16 @@ public sealed class DashenStatsClient : IDisposable
             if (p10Res == 0 && resistDamage > 0) p10Res = Math.Round(resistDamage * factor, 1);
         }
 
+        var heroGuidRaw = GetStr(item, "heroGuid", "heroId", "hero_id", "guid") ?? heroKeyHint ?? string.Empty;
+        var rawIconUrl = GetStr(item, "iconUrl", "heroIcon", "heroImg", "heroAvatar", "icon", "avatar", "headUrl", "imgUrl") ?? string.Empty;
+        var resolvedIconUrl = ResolveHeroIconUrl(heroGuidRaw, heroName, rawIconUrl);
+
         target.Add(new DashenHeroStatDto
         {
             QueueType = queueType,
             HeroName = heroName,
             RoleName = roleName,
-            IconUrl = GetStr(item, "iconUrl", "heroIcon", "heroImg", "heroAvatar", "icon", "avatar", "headUrl", "imgUrl") ?? string.Empty,
+            IconUrl = resolvedIconUrl,
             HeroLevel = heroLevel,
             HeroRankText = heroRankText,
             Games = games,
@@ -1961,7 +2049,10 @@ public sealed class DashenStatsClient : IDisposable
                 MapName = mapName,
                 MapModeZh = mapModeZh,
                 HeroName = heroName,
-                HeroIcon = GetStr(item, "heroIcon", "heroAvatar", "heroImg", "iconUrl", "avatar") ?? string.Empty,
+                HeroIcon = ResolveHeroIconUrl(
+                    GetStr(item, "heroGuid", "heroId", "hero_id") ?? string.Empty,
+                    heroName,
+                    GetStr(item, "heroIcon", "heroAvatar", "heroImg", "iconUrl", "avatar") ?? string.Empty),
                 RoleName = roleName,
                 RankText = rankText,
                 TeamScore = GetInt(item, "teamScore", "myScore", "ourScore", "allyScore", "selfScore", "score1"),
@@ -2076,7 +2167,10 @@ public sealed class DashenStatsClient : IDisposable
             CustomerToken = customerToken,
             Team = team,
             HeroName = heroName,
-            HeroIcon = GetStr(row, "heroIcon", "heroAvatar", "heroImg", "iconUrl", "avatar") ?? string.Empty,
+            HeroIcon = ResolveHeroIconUrl(
+                GetStr(row, "heroGuid", "heroId", "hero_id") ?? string.Empty,
+                heroName,
+                GetStr(row, "heroIcon", "heroAvatar", "heroImg", "iconUrl", "avatar") ?? string.Empty),
             RoleName = roleName,
             RankText = rankText,
             IsRanked = isRanked,
@@ -3625,6 +3719,7 @@ public sealed class DashenStatsClient : IDisposable
         RoleName = p.RoleName,
         RankText = p.RankText,
         RankSeason = p.RankSeason,
+        RankRoleName = p.RankRoleName,
         IsRanked = p.IsRanked,
         Kills = p.Kills,
         Deaths = p.Deaths,
@@ -3842,6 +3937,9 @@ public sealed class DashenStatsClient : IDisposable
             var playerRoleKey = ResolveRoleInfo(target.RoleName).RoleKey;
             var heroRoleKey = ResolveRoleInfo(DashenCatalog.ResolveHero(null, target.HeroName).RoleName).RoleKey;
             var isOpen = req.Is6v6OrOpen || string.Equals(playerRoleKey, "open", StringComparison.OrdinalIgnoreCase);
+            var targetRoleKey = isOpen
+                ? "open"
+                : (!string.IsNullOrWhiteSpace(playerRoleKey) ? playerRoleKey : heroRoleKey);
 
             var cachedEntry = TryGetCachedRankEntry(token, target.BnetId);
             if (cachedEntry != null)
@@ -3856,6 +3954,7 @@ public sealed class DashenStatsClient : IDisposable
                         {
                             RankText = selected.RankText,
                             RankSeason = selected.RankSeason,
+                            RankRoleName = selected.RankRoleName,
                             IsRanked = true
                         };
                     }
@@ -3863,12 +3962,18 @@ public sealed class DashenStatsClient : IDisposable
                 continue;
             }
 
-            List<DashenRoleRankDto> foundRoles = new();
-            var foundSeason = string.Empty;
+            var mergedRoles = new Dictionary<string, DashenRoleRankDto>(StringComparer.OrdinalIgnoreCase);
+            var latestSeasonFound = string.Empty;
             var aborted = false;
+            var probesForPlayer = 0;
 
-            foreach (var probeSeason in new[] { string.Empty, "24" })
+            foreach (var probeSeason in MatchRankProbeSeasons)
             {
+                if (probesForPlayer >= 4) break;
+                if (probesForPlayer > 0 && !_isCustomHandler)
+                    await Task.Delay(BatchThrottleDelay, ct);
+                probesForPlayer++;
+
                 try
                 {
                     using var doc = await QueryCountInfoAsync(cred, token, "sport", probeSeason, ct);
@@ -3877,12 +3982,21 @@ public sealed class DashenStatsClient : IDisposable
                     {
                         var roles = new List<DashenRoleRankDto>();
                         ParseRoleRanksInto(payload.Value, roles, probeSeason);
-                        if (roles.Any(r => r.IsRanked))
+                        foreach (var r in roles)
                         {
-                            foundRoles = roles;
-                            foundSeason = probeSeason;
-                            break;
+                            if (!r.IsRanked || string.IsNullOrWhiteSpace(r.RoleKey)) continue;
+                            if (!mergedRoles.ContainsKey(r.RoleKey))
+                            {
+                                r.RankSeason = probeSeason;
+                                mergedRoles[r.RoleKey] = r;
+                            }
+                            if (string.IsNullOrWhiteSpace(latestSeasonFound) && !string.IsNullOrWhiteSpace(probeSeason))
+                                latestSeasonFound = probeSeason;
                         }
+
+                        // 一旦拿到本局目标职责的段位即立即停止向更早赛季探测，减少请求次数。
+                        if (!string.IsNullOrWhiteSpace(targetRoleKey) && mergedRoles.ContainsKey(targetRoleKey))
+                            break;
                     }
                 }
                 catch (DashenApiException ex) when (ex.StatusCode is 401 or 403 or 429)
@@ -3901,7 +4015,12 @@ public sealed class DashenStatsClient : IDisposable
                 break;
 
             resp.FetchedCount++;
-            var newEntry = SaveRolesToRankCache(token, target.BnetId, foundRoles, foundSeason, cacheEmptyNegative: true);
+            var newEntry = SaveRolesToRankCache(
+                token,
+                target.BnetId,
+                mergedRoles.Values.ToList(),
+                latestSeasonFound,
+                cacheEmptyNegative: true);
             if (newEntry.HasAnyRank)
             {
                 var selected = SelectRoleRankForPlayer(newEntry, playerRoleKey, heroRoleKey, isOpen);
@@ -3911,6 +4030,7 @@ public sealed class DashenStatsClient : IDisposable
                     {
                         RankText = selected.RankText,
                         RankSeason = selected.RankSeason,
+                        RankRoleName = selected.RankRoleName,
                         IsRanked = true
                     };
                 }
@@ -4093,24 +4213,36 @@ public sealed class DashenStatsClient : IDisposable
 
     private void HarvestMatchDetailRanks(DashenMatchDetailResponse detail)
     {
+        var allPlayers = detail.Allies.Concat(detail.Enemies).ToList();
+        var is6v6OrOpen = allPlayers.Count > 10 ||
+                          detail.GameModeZh.Contains("开放", StringComparison.Ordinal) ||
+                          detail.GameModeZh.Contains("6v6", StringComparison.OrdinalIgnoreCase);
+
         var changed = false;
         var now = DateTime.UtcNow;
         lock (_rankCacheLock)
         {
-            foreach (var p in detail.Allies.Concat(detail.Enemies))
+            foreach (var p in allPlayers)
             {
                 if (!p.IsRanked || string.IsNullOrWhiteSpace(p.RankText)) continue;
+                if (!string.IsNullOrWhiteSpace(p.RankRoleName)) continue; // 跳过跨职责兜底标记，不污染主缓存
                 var keys = BuildRankCacheKeys(p.CustomerToken, p.BnetId);
                 if (keys.Count == 0) continue;
 
-                var roleKey = ResolveRoleInfo(p.RoleName).RoleKey;
-                var isKnownRole = roleKey is "tank" or "damage" or "support" or "open";
-                if (!isKnownRole)
+                string storeKey;
+                if (is6v6OrOpen)
                 {
-                    roleKey = ResolveRoleInfo(DashenCatalog.ResolveHero(null, p.HeroName).RoleName).RoleKey;
-                    isKnownRole = roleKey is "tank" or "damage" or "support" or "open";
+                    storeKey = "open";
                 }
-                var storeKey = isKnownRole ? roleKey : "open";
+                else
+                {
+                    var roleKey = ResolveRoleInfo(p.RoleName).RoleKey;
+                    if (roleKey is not ("tank" or "damage" or "support" or "open"))
+                        roleKey = ResolveRoleInfo(DashenCatalog.ResolveHero(null, p.HeroName).RoleName).RoleKey;
+                    if (roleKey is not ("tank" or "damage" or "support" or "open"))
+                        continue;
+                    storeKey = roleKey;
+                }
 
                 foreach (var k in keys)
                 {
@@ -4119,8 +4251,6 @@ public sealed class DashenStatsClient : IDisposable
                         entry = new CachedPlayerRankEntry { UpdatedUtc = now };
                         _rankCache[k] = entry;
                     }
-                    if (!isKnownRole && entry.Roles.ContainsKey(storeKey))
-                        continue;
 
                     entry.Roles[storeKey] = new CachedRoleRank
                     {
@@ -4209,12 +4339,23 @@ public sealed class DashenStatsClient : IDisposable
             {
                 if (entry.HasAnyRank)
                 {
-                    _rankCache[k] = new CachedPlayerRankEntry
+                    if (_rankCache.TryGetValue(k, out var existing) && IsRankEntryFresh(existing, now))
                     {
-                        Roles = new Dictionary<string, CachedRoleRank>(entry.Roles, StringComparer.OrdinalIgnoreCase),
-                        LatestRankedSeason = entry.LatestRankedSeason,
-                        UpdatedUtc = now
-                    };
+                        foreach (var kv in entry.Roles)
+                            existing.Roles[kv.Key] = kv.Value;
+                        if (!string.IsNullOrWhiteSpace(entry.LatestRankedSeason))
+                            existing.LatestRankedSeason = entry.LatestRankedSeason;
+                        existing.UpdatedUtc = now;
+                    }
+                    else
+                    {
+                        _rankCache[k] = new CachedPlayerRankEntry
+                        {
+                            Roles = new Dictionary<string, CachedRoleRank>(entry.Roles, StringComparer.OrdinalIgnoreCase),
+                            LatestRankedSeason = entry.LatestRankedSeason,
+                            UpdatedUtc = now
+                        };
+                    }
                 }
                 else if (!_rankCache.TryGetValue(k, out var existing) || !IsRankEntryFresh(existing, now) || !existing.HasAnyRank)
                 {
@@ -4255,6 +4396,7 @@ public sealed class DashenStatsClient : IDisposable
             {
                 p.RankText = selected.RankText;
                 p.RankSeason = selected.RankSeason;
+                p.RankRoleName = selected.RankRoleName;
                 p.IsRanked = true;
                 anyApplied = true;
             }
@@ -4264,7 +4406,7 @@ public sealed class DashenStatsClient : IDisposable
             detail.RankRangeText = ComputeRankRangeText(detail.Allies, detail.Enemies);
     }
 
-    private static (string RankText, string RankSeason, bool IsRanked) SelectRoleRankForPlayer(
+    private static (string RankText, string RankSeason, string RankRoleName, bool IsRanked) SelectRoleRankForPlayer(
         CachedPlayerRankEntry entry,
         string playerRoleKey,
         string heroRoleKey,
@@ -4280,23 +4422,52 @@ public sealed class DashenStatsClient : IDisposable
             return false;
         }
 
-        if (is6v6OrOpen)
+        // 1. 严格优先匹配本局游玩职责（6v6/开放局取 open，预设局取本局对应职责）。
+        var primaryKey = is6v6OrOpen
+            ? "open"
+            : (!string.IsNullOrWhiteSpace(playerRoleKey) ? playerRoleKey : heroRoleKey);
+
+        if (TryPick(entry, primaryKey, out var exactHit))
+            return (exactHit.RankText, exactHit.Season, string.Empty, true);
+
+        // 2. 仅当本局职责在当前及历史已探查赛季均无段位时，兜底展示最高其他职责段位并显式标注职责名称。
+        string bestRoleKey = string.Empty;
+        CachedRoleRank? bestRole = null;
+        int bestScore = -1;
+        int bestSeasonNum = -1;
+
+        foreach (var (rk, cr) in entry.Roles)
         {
-            if (TryPick(entry, heroRoleKey, out var heroHit))
-                return (heroHit.RankText, heroHit.Season, true);
-            if (TryPick(entry, "open", out var openHit))
-                return (openHit.RankText, openHit.Season, true);
-            return (string.Empty, string.Empty, false);
+            if (string.IsNullOrWhiteSpace(cr.RankText)) continue;
+            if (string.Equals(rk, primaryKey, StringComparison.OrdinalIgnoreCase)) continue;
+            var score = ComputeRankOrderScore(cr.RankText);
+            var seasonNum = int.TryParse(cr.Season, NumberStyles.Integer, CultureInfo.InvariantCulture, out var sn)
+                ? sn
+                : (string.IsNullOrWhiteSpace(cr.Season) ? 999 : 0);
+            if (bestRole == null || score > bestScore || (score == bestScore && seasonNum > bestSeasonNum))
+            {
+                bestRoleKey = rk;
+                bestRole = cr;
+                bestScore = score;
+                bestSeasonNum = seasonNum;
+            }
         }
 
-        if (TryPick(entry, playerRoleKey, out var roleHit))
-            return (roleHit.RankText, roleHit.Season, true);
-        if (TryPick(entry, heroRoleKey, out var hHit))
-            return (hHit.RankText, hHit.Season, true);
-        if (TryPick(entry, "open", out var oHit))
-            return (oHit.RankText, oHit.Season, true);
-        return (string.Empty, string.Empty, false);
+        if (bestRole != null)
+            return (bestRole.RankText, bestRole.Season, RoleKeyToShortZh(bestRoleKey), true);
+
+        return (string.Empty, string.Empty, string.Empty, false);
     }
+
+    private static string RoleKeyToShortZh(string roleKey) =>
+        (roleKey ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "tank" => "重装",
+            "damage" => "输出",
+            "support" => "支援",
+            "open" => "开放",
+            _ => string.Empty
+        };
 
     private CachedPlayerRankEntry? TryGetCachedRankEntry(string? customerToken, string? bnetId)
     {
@@ -5185,6 +5356,425 @@ public sealed class DashenStatsClient : IDisposable
         }
 
         return seen.ToList();
+    }
+
+    private static string ResolveHeroIconUrl(string heroGuid, string heroName, string rawIconUrl)
+    {
+        var cleanRaw = rawIconUrl?.Trim() ?? string.Empty;
+        var cleanGuid = heroGuid?.Trim() ?? string.Empty;
+        var cleanName = heroName?.Trim() ?? string.Empty;
+
+        if (!string.IsNullOrEmpty(cleanRaw))
+        {
+            if (!string.IsNullOrEmpty(cleanGuid)) DynamicHeroIcons[cleanGuid] = cleanRaw;
+            if (!string.IsNullOrEmpty(cleanName)) DynamicHeroIcons[cleanName] = cleanRaw;
+            return cleanRaw;
+        }
+
+        if (!string.IsNullOrEmpty(cleanGuid) && DynamicHeroIcons.TryGetValue(cleanGuid, out var byGuid))
+            return byGuid;
+        if (!string.IsNullOrEmpty(cleanName) && DynamicHeroIcons.TryGetValue(cleanName, out var byName))
+            return byName;
+
+        var catIcon = DashenCatalog.ResolveHeroIcon(cleanGuid, cleanName);
+        if (!string.IsNullOrEmpty(catIcon))
+        {
+            if (!string.IsNullOrEmpty(cleanGuid)) DynamicHeroIcons.TryAdd(cleanGuid, catIcon);
+            if (!string.IsNullOrEmpty(cleanName)) DynamicHeroIcons.TryAdd(cleanName, catIcon);
+            return catIcon;
+        }
+
+        return string.Empty;
+    }
+
+    private void RegisterKnownBattleTagToken(string? battleTag, string? customerToken)
+    {
+        var tag = (battleTag ?? string.Empty).Replace('＃', '#').Trim();
+        var tok = (customerToken ?? string.Empty).Trim();
+        if (string.IsNullOrEmpty(tag) || string.IsNullOrEmpty(tok)) return;
+        _knownBattleTagTokens[tag] = tok;
+    }
+
+    private void HarvestMatchKnownTokens(DashenMatchDetailResponse detail)
+    {
+        foreach (var p in detail.Allies.Concat(detail.Enemies))
+            RegisterKnownBattleTagToken(p.BattleTag, p.CustomerToken);
+    }
+
+    private string TryResolveTokenFromLocalIndex(string battleTag)
+    {
+        var key = (battleTag ?? string.Empty).Replace('＃', '#').Trim();
+        if (string.IsNullOrEmpty(key)) return string.Empty;
+
+        if (_knownBattleTagTokens.TryGetValue(key, out var memHit) && !string.IsNullOrWhiteSpace(memHit))
+            return memHit;
+
+        if (!Directory.Exists(_matchCacheDir)) return string.Empty;
+
+        string? uniquePrefixToken = null;
+        var prefixAmbiguous = false;
+        var hasHash = key.Contains('#', StringComparison.Ordinal);
+
+        foreach (var fi in new DirectoryInfo(_matchCacheDir).EnumerateFiles("v2_*.json").OrderByDescending(f => f.LastWriteTimeUtc))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(fi.FullName));
+                using var extracted = ExtractMatchDetailRoot(doc.RootElement);
+                if (extracted == null || extracted.RootElement.ValueKind != JsonValueKind.Object) continue;
+                var obj = extracted.RootElement;
+                foreach (var listKey in new[] { "teammateList", "enemyList", "allies", "enemies", "players" })
+                {
+                    if (!TryGetArray(obj, out var arr, listKey)) continue;
+                    foreach (var row in arr.EnumerateArray())
+                    {
+                        if (row.ValueKind != JsonValueKind.Object) continue;
+                        var name = (GetStr(row, "name", "playerName", "battleTag", "bnetTag") ?? string.Empty).Replace('＃', '#').Trim();
+                        var tok = (GetStr(row, "customerToken", "customer_token", "token", "userToken") ?? string.Empty).Trim();
+                        if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(tok)) continue;
+
+                        _knownBattleTagTokens.TryAdd(name, tok);
+                        if (string.Equals(name, key, StringComparison.OrdinalIgnoreCase))
+                            return tok;
+
+                        if (!hasHash && !prefixAmbiguous)
+                        {
+                            var hashIdx = name.IndexOf('#');
+                            var bare = hashIdx > 0 ? name[..hashIdx] : name;
+                            if (string.Equals(bare, key, StringComparison.OrdinalIgnoreCase))
+                            {
+                                if (uniquePrefixToken == null) uniquePrefixToken = tok;
+                                else if (!string.Equals(uniquePrefixToken, tok, StringComparison.Ordinal)) prefixAmbiguous = true;
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore corrupt local match cache files
+            }
+        }
+
+        return (!hasHash && !prefixAmbiguous && !string.IsNullOrEmpty(uniquePrefixToken))
+            ? uniquePrefixToken
+            : string.Empty;
+    }
+
+    public async Task<DashenSeasonRanksResponse> QuerySeasonRanksAsync(
+        DashenCredential cred,
+        DashenSeasonRanksRequest req,
+        CancellationToken ct)
+    {
+        var btag = (req.BattleTag ?? string.Empty).Replace('＃', '#').Trim();
+        var customerToken = (req.CustomerToken ?? string.Empty).Trim();
+        var bnetId = (req.BnetId ?? string.Empty).Trim();
+        var isSelf = req.Self ||
+                     (!string.IsNullOrWhiteSpace(btag) &&
+                      !string.IsNullOrWhiteSpace(cred.SavedBattleTag) &&
+                      string.Equals(btag, cred.SavedBattleTag.Trim(), StringComparison.OrdinalIgnoreCase));
+
+        if (string.IsNullOrWhiteSpace(customerToken) && isSelf && !string.IsNullOrWhiteSpace(cred.SelfCustomerToken))
+            customerToken = cred.SelfCustomerToken.Trim();
+        if (string.IsNullOrWhiteSpace(customerToken) && isSelf && _selfCustomerTokenCache.TryGetValue(cred.RoleId, out var selfTok))
+            customerToken = selfTok;
+        if (string.IsNullOrWhiteSpace(customerToken) && !string.IsNullOrWhiteSpace(btag))
+            customerToken = TryResolveTokenFromLocalIndex(btag);
+
+        var useAccountEndpoint = string.IsNullOrWhiteSpace(customerToken) && isSelf;
+        if (string.IsNullOrWhiteSpace(customerToken) && !useAccountEndpoint)
+            throw new DashenApiException("缺少玩家查询凭证，请先加载该玩家战绩后再查看全赛季段位汇总。", 400);
+
+        var playerKey = !string.IsNullOrWhiteSpace(customerToken)
+            ? "ct:" + customerToken
+            : (!string.IsNullOrWhiteSpace(bnetId) ? "bid:" + bnetId : "self:" + cred.RoleId);
+
+        var targetSeasons = (req.Seasons is { Count: > 0 }
+                ? req.Seasons.Select(NormalizeSeason).Where(s => !string.IsNullOrEmpty(s)).Distinct(StringComparer.Ordinal).ToList()
+                : AllCnSeasons.ToList());
+
+        var latestSeason = AllCnSeasons[0];
+        var resp = new DashenSeasonRanksResponse
+        {
+            BattleTag = btag,
+            CustomerToken = customerToken,
+            BnetId = bnetId
+        };
+
+        var seasonItems = new List<DashenSeasonRankItemDto>(targetSeasons.Count);
+        var cacheChanged = false;
+        var networkCalls = 0;
+
+        foreach (var s in targetSeasons)
+        {
+            ct.ThrowIfCancellationRequested();
+            var isLatestSeason = string.Equals(s, latestSeason, StringComparison.Ordinal);
+            var cachedSnap = TryGetCachedSeasonRank(playerKey, s, isLatestSeason, req.Refresh);
+            if (cachedSnap != null)
+            {
+                resp.CacheHits++;
+                seasonItems.Add(ToSeasonRankItemDto(cachedSnap, fromCache: true));
+                continue;
+            }
+
+            if (req.CacheOnly)
+            {
+                resp.RemainingCount++;
+                continue;
+            }
+
+            if (resp.AbortedByRateLimit)
+            {
+                resp.RemainingCount++;
+                continue;
+            }
+
+            if (networkCalls > 0 && !_isCustomHandler)
+                await Task.Delay(BatchThrottleDelay, ct);
+            networkCalls++;
+
+            try
+            {
+                using var doc = useAccountEndpoint
+                    ? await SendAccountGetJsonAsync(
+                        cred,
+                        "queryCountInfo",
+                        new Dictionary<string, string> { ["gameMode"] = "sport", ["season"] = s },
+                        ct)
+                    : await QueryCountInfoAsync(cred, customerToken, "sport", s, ct);
+
+                var payload = UnwrapPayload(doc.RootElement);
+                var roles = new List<DashenRoleRankDto>();
+                if (payload.HasValue)
+                    ParseRoleRanksInto(payload.Value, roles, s);
+
+                var rankedOrPlayed = roles.Where(r => r.IsRanked || r.Games > 0).ToList();
+                var totalGames = rankedOrPlayed.Sum(r => r.Games);
+                var totalWins = rankedOrPlayed.Sum(r => r.Wins);
+                var winRate = totalGames > 0 ? Math.Round(totalWins * 100.0 / totalGames, 1) : 0;
+
+                var snap = new CachedSeasonRankSnapshot
+                {
+                    Season = s,
+                    HasData = rankedOrPlayed.Count > 0,
+                    TotalGames = totalGames,
+                    TotalWins = totalWins,
+                    WinRate = winRate,
+                    Roles = rankedOrPlayed.Select(r => new DashenSeasonRoleRankDto
+                    {
+                        RoleKey = r.RoleKey,
+                        RoleName = r.RoleName,
+                        CurrentRank = r.CurrentRank,
+                        PeakRank = r.PeakRank,
+                        IsRanked = r.IsRanked,
+                        Games = r.Games,
+                        Wins = r.Wins,
+                        Losses = r.Losses,
+                        WinRate = r.WinRate,
+                        Kda = r.Kda
+                    }).ToList(),
+                    UpdatedUtc = DateTime.UtcNow
+                };
+
+                PutCachedSeasonRank(playerKey, s, snap);
+                cacheChanged = true;
+                resp.FetchedCount++;
+                seasonItems.Add(ToSeasonRankItemDto(snap, fromCache: false));
+
+                if (roles.Any(r => r.IsRanked))
+                    SaveRolesToRankCache(customerToken, bnetId, roles, s, cacheEmptyNegative: false);
+            }
+            catch (DashenApiException ex) when (ex.StatusCode is 401 or 403 or 429)
+            {
+                resp.AbortedByRateLimit = true;
+                resp.RemainingCount++;
+                resp.Notice = $"已中止剩余赛季拉取：{ex.Message}";
+            }
+            catch (DashenApiException)
+            {
+                // 该赛季接口无记录（如 404），记为空快照避免重复请求历史空赛季
+                var emptySnap = new CachedSeasonRankSnapshot
+                {
+                    Season = s,
+                    HasData = false,
+                    UpdatedUtc = DateTime.UtcNow
+                };
+                PutCachedSeasonRank(playerKey, s, emptySnap);
+                cacheChanged = true;
+                resp.FetchedCount++;
+                seasonItems.Add(ToSeasonRankItemDto(emptySnap, fromCache: false));
+            }
+        }
+
+        if (cacheChanged)
+            SaveSeasonRankCacheToDisk();
+
+        resp.Seasons = seasonItems;
+        resp.CareerPeaks = ComputeCareerPeaks(seasonItems);
+        if (string.IsNullOrWhiteSpace(resp.Notice) && req.CacheOnly && resp.RemainingCount > 0)
+            resp.Notice = $"已加载 {resp.CacheHits} 个本地缓存赛季，尚有 {resp.RemainingCount} 个历史赛季可点击拉取（拉取后永久缓存）。";
+
+        return resp;
+    }
+
+    private static DashenSeasonRankItemDto ToSeasonRankItemDto(CachedSeasonRankSnapshot snap, bool fromCache) => new()
+    {
+        Season = snap.Season,
+        HasData = snap.HasData,
+        FromCache = fromCache,
+        TotalGames = snap.TotalGames,
+        TotalWins = snap.TotalWins,
+        WinRate = snap.WinRate,
+        Roles = snap.Roles.Select(r => new DashenSeasonRoleRankDto
+        {
+            RoleKey = r.RoleKey,
+            RoleName = r.RoleName,
+            CurrentRank = r.CurrentRank,
+            PeakRank = r.PeakRank,
+            IsRanked = r.IsRanked,
+            Games = r.Games,
+            Wins = r.Wins,
+            Losses = r.Losses,
+            WinRate = r.WinRate,
+            Kda = r.Kda
+        }).ToList()
+    };
+
+    private static List<DashenCareerPeakRankDto> ComputeCareerPeaks(List<DashenSeasonRankItemDto> seasons)
+    {
+        var roleOrder = new (string Key, string Name)[]
+        {
+            ("tank", "重装"),
+            ("damage", "输出"),
+            ("support", "支援"),
+            ("open", "6v6 开放职责")
+        };
+
+        var peaks = new List<DashenCareerPeakRankDto>(4);
+        foreach (var (key, name) in roleOrder)
+        {
+            string bestRank = string.Empty;
+            string bestSeason = string.Empty;
+            int bestScore = 0;
+
+            foreach (var s in seasons)
+            {
+                var role = s.Roles.FirstOrDefault(r => string.Equals(r.RoleKey, key, StringComparison.OrdinalIgnoreCase));
+                if (role == null || !role.IsRanked) continue;
+                var candidate = !string.IsNullOrWhiteSpace(role.PeakRank) && !string.Equals(role.PeakRank, "无", StringComparison.Ordinal)
+                    ? role.PeakRank
+                    : role.CurrentRank;
+                var score = ComputeRankOrderScore(candidate);
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestRank = candidate;
+                    bestSeason = s.Season;
+                }
+            }
+
+            if (bestScore > 0)
+            {
+                peaks.Add(new DashenCareerPeakRankDto
+                {
+                    RoleKey = key,
+                    RoleName = name,
+                    PeakRank = bestRank,
+                    PeakSeason = bestSeason
+                });
+            }
+        }
+        return peaks;
+    }
+
+    private CachedSeasonRankSnapshot? TryGetCachedSeasonRank(string playerKey, string season, bool isLatestSeason, bool forceRefresh)
+    {
+        if (forceRefresh && isLatestSeason) return null;
+        lock (_seasonRankCacheLock)
+        {
+            if (!_seasonRankCache.TryGetValue(playerKey, out var bySeason)) return null;
+            if (!bySeason.TryGetValue(season, out var snap)) return null;
+            if (isLatestSeason && snap.UpdatedUtc + CurrentSeasonHistoryCacheTtl <= DateTime.UtcNow)
+                return null;
+            return snap;
+        }
+    }
+
+    private void PutCachedSeasonRank(string playerKey, string season, CachedSeasonRankSnapshot snap)
+    {
+        lock (_seasonRankCacheLock)
+        {
+            if (!_seasonRankCache.TryGetValue(playerKey, out var bySeason))
+            {
+                bySeason = new Dictionary<string, CachedSeasonRankSnapshot>(StringComparer.OrdinalIgnoreCase);
+                _seasonRankCache[playerKey] = bySeason;
+            }
+            bySeason[season] = snap;
+        }
+    }
+
+    private void LoadSeasonRankCacheFromDisk()
+    {
+        if (!File.Exists(_seasonRankCachePath)) return;
+        try
+        {
+            var json = File.ReadAllText(_seasonRankCachePath, Encoding.UTF8);
+            var loaded = JsonSerializer.Deserialize<Dictionary<string, Dictionary<string, CachedSeasonRankSnapshot>>>(json);
+            if (loaded == null) return;
+            lock (_seasonRankCacheLock)
+            {
+                _seasonRankCache = new Dictionary<string, Dictionary<string, CachedSeasonRankSnapshot>>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (pk, map) in loaded)
+                {
+                    if (map == null) continue;
+                    _seasonRankCache[pk] = new Dictionary<string, CachedSeasonRankSnapshot>(map, StringComparer.OrdinalIgnoreCase);
+                }
+            }
+        }
+        catch
+        {
+            // Ignore unreadable or corrupt season rank cache
+        }
+    }
+
+    private void SaveSeasonRankCacheToDisk()
+    {
+        string json;
+        lock (_seasonRankCacheLock)
+        {
+            json = JsonSerializer.Serialize(_seasonRankCache);
+        }
+
+        var tmp = _seasonRankCachePath + "." + Path.GetRandomFileName();
+        try
+        {
+            File.WriteAllText(tmp, json, Encoding.UTF8);
+            File.Move(tmp, _seasonRankCachePath, overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Ignore transient IO failures
+        }
+        finally
+        {
+            try { File.Delete(tmp); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    private int ClearSeasonRankCache()
+    {
+        lock (_seasonRankCacheLock) _seasonRankCache.Clear();
+        if (!File.Exists(_seasonRankCachePath)) return 0;
+        try
+        {
+            File.Delete(_seasonRankCachePath);
+            return 1;
+        }
+        catch
+        {
+            return 0;
+        }
     }
 
     public void Dispose()

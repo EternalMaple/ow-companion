@@ -476,6 +476,7 @@ export interface DashenMatchPlayerDto {
   roleName: string;
   rankText: string;
   rankSeason: string;
+  rankRoleName?: string;
   isRanked: boolean;
   kills: number;
   deaths: number;
@@ -724,4 +725,47 @@ export interface DashenLocalAnalyticsResponse {
   recentTrend: DashenLocalTrendPointDto[];
   records: DashenLocalRecordDto[];
   notice: string;
+}
+
+export interface DashenSeasonRoleRankDto {
+  roleKey: 'tank' | 'damage' | 'support' | 'open' | string;
+  roleName: string;
+  currentRank: string;
+  peakRank: string;
+  isRanked: boolean;
+  games: number;
+  wins: number;
+  losses: number;
+  winRate: number;
+  kda: number;
+}
+
+export interface DashenSeasonRankItemDto {
+  season: string;
+  hasData: boolean;
+  fromCache: boolean;
+  totalGames: number;
+  totalWins: number;
+  winRate: number;
+  roles: DashenSeasonRoleRankDto[];
+}
+
+export interface DashenCareerPeakRankDto {
+  roleKey: string;
+  roleName: string;
+  peakRank: string;
+  peakSeason: string;
+}
+
+export interface DashenSeasonRanksResponse {
+  battleTag: string;
+  customerToken: string;
+  bnetId: string;
+  cacheHits: number;
+  fetchedCount: number;
+  remainingCount: number;
+  abortedByRateLimit: boolean;
+  notice: string;
+  careerPeaks: DashenCareerPeakRankDto[];
+  seasons: DashenSeasonRankItemDto[];
 }

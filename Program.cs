@@ -433,10 +433,10 @@ internal static class Program
                 {
                     Ok = true,
                     HasUpdate = false,
-                    CurrentVersion = "1.5.0",
+                    CurrentVersion = "1.5.1",
                     Edition = "Lite",
-                    LatestVersion = "1.5.0",
-                    Message = "当前已是最新版本（v1.5.0 · Lite）"
+                    LatestVersion = "1.5.1",
+                    Message = "当前已是最新版本（v1.5.1 · Lite）"
                 }),
                 openPlayerWindow: req => capturedPlayerWindow = req);
             server.Start();
@@ -459,7 +459,7 @@ internal static class Program
                 var statusRoot = statusDoc.RootElement;
                 var appVersion = statusRoot.GetProperty("appVersion").GetString();
                 var appEdition = statusRoot.GetProperty("appEdition").GetString();
-                if (appVersion != "1.5.0" || appEdition is not ("Lite" or "Full"))
+                if (appVersion != "1.5.1" || appEdition is not ("Lite" or "Full"))
                     throw new InvalidOperationException($"Unexpected appVersion/appEdition in /api/status: {appVersion} / {appEdition}");
             }
 
@@ -473,8 +473,8 @@ internal static class Program
                 var uRoot = updateCheckDoc.RootElement;
                 if (!uRoot.GetProperty("ok").GetBoolean() ||
                     uRoot.GetProperty("hasUpdate").GetBoolean() ||
-                    uRoot.GetProperty("currentVersion").GetString() != "1.5.0" ||
-                    uRoot.GetProperty("message").GetString() != "当前已是最新版本（v1.5.0 · Lite）")
+                    uRoot.GetProperty("currentVersion").GetString() != "1.5.1" ||
+                    uRoot.GetProperty("message").GetString() != "当前已是最新版本（v1.5.1 · Lite）")
                     throw new InvalidOperationException($"POST /api/update/check response unexpected: {updateCheckJson}");
             }
 
@@ -1303,7 +1303,7 @@ internal static class Program
                 var mr2 = rankClient.QueryMatchRanksAsync(numericCred, rReq, CancellationToken.None).GetAwaiter().GetResult();
                 if (mr1.FetchedCount != 2 || mr1.FromCacheCount != 0 ||
                     !mr1.Ranks.TryGetValue("c-open-fb", out var openRank) || openRank.RankText != "白金 5" || openRank.RankSeason != "24" ||
-                    !mr1.Ranks.TryGetValue("c-hero-hit", out var heroRank) || heroRank.RankText != "钻石 2" || heroRank.RankSeason != "24" ||
+                    !mr1.Ranks.TryGetValue("c-hero-hit", out var heroRank) || heroRank.RankText != "黄金 1" || heroRank.RankSeason != "24" ||
                     mr2.FromCacheCount != 2 || mr2.FetchedCount != 0 || rankProbeCalls != callsAfterFirst)
                     throw new InvalidOperationException($"Iteration 4 QueryMatchRanksAsync 6v6 fallback or 24h cache failed: fetched={mr1.FetchedCount}, cached2={mr2.FromCacheCount}, calls1={callsAfterFirst}, calls2={rankProbeCalls}");
             }
@@ -2026,6 +2026,8 @@ internal static class Program
                 throw new InvalidOperationException($"Wave 10b BuildFfmpegArgs speed+trim failed: {speedTrimArgs}");
             }
 
+            CheckStatsV151Fixes(tempRoot);
+
             Console.WriteLine("SMOKE_TEST_PASSED");
             return 0;
         }
@@ -2035,11 +2037,182 @@ internal static class Program
         }
     }
 
+    private static void CheckStatsV151Fixes(string tempRoot)
+    {
+        // 1. 英雄图标目录覆盖 & ParsePlayerOverview 自动补全缺失的 IconUrl + 区分 Ave vs Per10
+        var tracerIcon = DashenCatalog.ResolveHeroIcon("207165582859042819", null);
+        var illariIcon = DashenCatalog.ResolveHeroIcon("207165582859043612", null);
+        if (!tracerIcon.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+            !illariIcon.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("DashenCatalog hero icon URLs missing.");
+
+        const string countSampleJson = """
+        {
+          "code": 0,
+          "data": {
+            "presetsHeroUseSummaryList": [
+              {
+                "heroGuid": "207165582859042819",
+                "matchSum": 10,
+                "winSum": 6,
+                "winRate": "60.00",
+                "gameTime": 3600,
+                "statAveCount": { "603482350067646495": 12.5, "603482350067647671": 6000 },
+                "statPerTenMinCount": { "603482350067646495": 20.8, "603482350067647671": 10000 }
+              }
+            ]
+          }
+        }
+        """;
+        using var countDoc = JsonDocument.Parse(countSampleJson);
+        var ov = DashenStatsClient.ParsePlayerOverview("Test#1234", "tok_test", "sport", "25", null, countDoc.RootElement, null);
+        if (ov.HeroStats.Count != 1 ||
+            string.IsNullOrWhiteSpace(ov.HeroStats[0].IconUrl) ||
+            Math.Abs(ov.HeroStats[0].AveKills - 12.5) > 0.01 ||
+            Math.Abs(ov.HeroStats[0].Per10Kills - 20.8) > 0.01)
+            throw new InvalidOperationException("Season hero icon fallback or Ave/Per10 parsing failed.");
+
+        // 2. 403 有界冷却（非 0 秒）与手动 ResetGuardCooldown
+        var guardDir = Path.Combine(tempRoot, "v151-guard");
+        using (var guardClient = new DashenStatsClient(guardDir))
+        {
+            guardClient.TripBlocked403ForTest();
+            var (blocked, rem) = guardClient.GetGuardState();
+            if (!blocked || rem <= 0)
+                throw new InvalidOperationException($"403 guard should have bounded positive cooldown, got blocked={blocked}, rem={rem}");
+            guardClient.ClearAllCaches();
+            var (blockedAfterClear, _) = guardClient.GetGuardState();
+            if (!blockedAfterClear)
+                throw new InvalidOperationException("ClearAllCaches must not reset 403 guard state.");
+            guardClient.ResetGuardCooldown();
+            var (blockedAfterReset, remAfterReset) = guardClient.GetGuardState();
+            if (blockedAfterReset || remAfterReset != 0)
+                throw new InvalidOperationException("ResetGuardCooldown failed.");
+        }
+
+        // 3. 对局段位：开放职责局取 open，预设职责无本职责段位时兜底其他职责并显式标注 RankRoleName
+        var rankDir = Path.Combine(tempRoot, "v151-ranks");
+        var cred = new DashenCredential { RoleId = "10001", Token = "t", Dts = 2026, Server = 1 };
+        using (var rankClient = new DashenStatsClient(rankDir, new MockDashenHttpHandler(url =>
+        {
+            if (url.Contains("token=tok_open_player", StringComparison.Ordinal))
+            {
+                return (HttpStatusCode.OK, """
+                {"code":0,"data":{"guideCountData":[
+                  {"roleType":"dps","lastRankInfo":{"rankName":"Grandmaster","rankSubTier":1},"matchSum":10,"winRate":"60"},
+                  {"roleType":"open","lastRankInfo":{"rankName":"Diamond","rankSubTier":3},"matchSum":8,"winRate":"50"}
+                ]}}
+                """);
+            }
+            if (url.Contains("token=tok_sup_only", StringComparison.Ordinal))
+            {
+                if (url.Contains("season=25", StringComparison.Ordinal))
+                {
+                    return (HttpStatusCode.OK, """
+                    {"code":0,"data":{"guideCountData":[
+                      {"roleType":"healer","lastRankInfo":{"rankName":"Platinum","rankSubTier":2},"matchSum":12,"winRate":"58.3"}
+                    ]}}
+                    """);
+                }
+                return (HttpStatusCode.OK, """{"code":0,"data":{"guideCountData":[]}}""");
+            }
+            return (HttpStatusCode.OK, """{"code":0,"data":{}}""");
+        })))
+        {
+            var openResp = rankClient.QueryMatchRanksAsync(cred, new DashenMatchRanksRequest
+            {
+                MatchId = "m_open",
+                Is6v6OrOpen = true,
+                Players = [new DashenMatchRankTargetDto { CustomerToken = "tok_open_player", HeroName = "猎空", RoleName = "输出" }]
+            }, CancellationToken.None).GetAwaiter().GetResult();
+            if (!openResp.Ranks.TryGetValue("tok_open_player", out var openRank) ||
+                openRank.RankText != "钻石 3" ||
+                !string.IsNullOrEmpty(openRank.RankRoleName))
+                throw new InvalidOperationException($"Open queue rank mismatch: {openRank?.RankText} / {openRank?.RankRoleName}");
+
+            var fallbackResp = rankClient.QueryMatchRanksAsync(cred, new DashenMatchRanksRequest
+            {
+                MatchId = "m_preset",
+                Is6v6OrOpen = false,
+                Players = [new DashenMatchRankTargetDto { CustomerToken = "tok_sup_only", HeroName = "猎空", RoleName = "输出" }]
+            }, CancellationToken.None).GetAwaiter().GetResult();
+            if (!fallbackResp.Ranks.TryGetValue("tok_sup_only", out var fbRank) ||
+                fbRank.RankText != "白金 2" ||
+                fbRank.RankSeason != "25" ||
+                fbRank.RankRoleName != "支援")
+                throw new InvalidOperationException($"Cross-role fallback rank mismatch: {fbRank?.RankText} / {fbRank?.RankRoleName} / S{fbRank?.RankSeason}");
+        }
+
+        // 4. 本地对局缓存 BattleTag -> CustomerToken 反查（绕过 searchBnetAccount 返回 data=null）
+        var idxDir = Path.Combine(tempRoot, "v151-local-token");
+        var idxCacheDir = Path.Combine(idxDir, "dashen-match-cache");
+        Directory.CreateDirectory(idxCacheDir);
+        File.WriteAllText(Path.Combine(idxCacheDir, "v2_self_10001_m99_abcdef12.json"), """
+        {"code":0,"data":{"matchId":"m99","teammateList":[{"name":"Teammate#7788","bnetId":"20002","customerToken":"tok_local_7788","heroGuid":"207165582859042819"}]}}
+        """);
+        using (var idxClient = new DashenStatsClient(idxDir, new MockDashenHttpHandler(url =>
+        {
+            if (url.Contains("searchBnetAccount", StringComparison.Ordinal))
+                return (HttpStatusCode.OK, """{"code":0,"success":true,"data":null}""");
+            if (url.Contains("customer/queryCard", StringComparison.Ordinal) && url.Contains("tok_local_7788", StringComparison.Ordinal))
+                return (HttpStatusCode.OK, """{"code":0,"data":{"name":"Teammate#7788","bnetId":"20002","customerToken":"tok_local_7788"}}""");
+            if (url.Contains("customer/queryCountInfo", StringComparison.Ordinal))
+                return (HttpStatusCode.OK, """{"code":0,"data":{}}""");
+            if (url.Contains("customer/queryMatchList", StringComparison.Ordinal))
+                return (HttpStatusCode.OK, """{"code":0,"data":{"matchList":[]}}""");
+            return (HttpStatusCode.NotFound, "{}");
+        })))
+        {
+            var resolvedOv = idxClient.QueryPlayerOverviewAsync(cred, new DashenPlayerRequest
+            {
+                BattleTag = "Teammate#7788",
+                GameMode = "sport"
+            }, CancellationToken.None).GetAwaiter().GetResult();
+            if (resolvedOv.CustomerToken != "tok_local_7788" || resolvedOv.BattleTag != "Teammate#7788")
+                throw new InvalidOperationException("Local match-cache BattleTag -> CustomerToken fallback failed.");
+        }
+
+        // 5. 全赛季段位汇总 + 磁盘永久缓存校验
+        var srDir = Path.Combine(tempRoot, "v151-season-ranks");
+        var srHandler = new MockDashenHttpHandler(url =>
+        {
+            if (url.Contains("season=25", StringComparison.Ordinal))
+                return (HttpStatusCode.OK, """{"code":0,"data":{"guideCountData":[{"roleType":"dps","lastRankInfo":{"rankName":"Diamond","rankSubTier":4},"maxRankInfo":{"rankName":"Diamond","rankSubTier":2},"matchSum":20,"winRate":"55.0"}]}}""");
+            if (url.Contains("season=24", StringComparison.Ordinal))
+                return (HttpStatusCode.OK, """{"code":0,"data":{"guideCountData":[{"roleType":"dps","lastRankInfo":{"rankName":"Master","rankSubTier":5},"maxRankInfo":{"rankName":"Master","rankSubTier":3},"matchSum":30,"winRate":"60.0"}]}}""");
+            return (HttpStatusCode.OK, """{"code":0,"data":{"guideCountData":[]}}""");
+        });
+        using (var srClient = new DashenStatsClient(srDir, srHandler))
+        {
+            var first = srClient.QuerySeasonRanksAsync(cred, new DashenSeasonRanksRequest
+            {
+                BattleTag = "PeakPlayer#1001",
+                CustomerToken = "tok_peak",
+                Seasons = ["25", "24"]
+            }, CancellationToken.None).GetAwaiter().GetResult();
+            if (first.FetchedCount != 2 || first.CareerPeaks.Count != 1 ||
+                first.CareerPeaks[0].PeakRank != "大师 3" || first.CareerPeaks[0].PeakSeason != "24")
+                throw new InvalidOperationException($"SeasonRanks first fetch mismatch: {first.CareerPeaks.FirstOrDefault()?.PeakRank}");
+        }
+        using (var srReloaded = new DashenStatsClient(srDir, new MockDashenHttpHandler(_ => throw new InvalidOperationException("Should hit disk cache"))))
+        {
+            var cached = srReloaded.QuerySeasonRanksAsync(cred, new DashenSeasonRanksRequest
+            {
+                BattleTag = "PeakPlayer#1001",
+                CustomerToken = "tok_peak",
+                Seasons = ["25", "24"],
+                CacheOnly = true
+            }, CancellationToken.None).GetAwaiter().GetResult();
+            if (cached.CacheHits != 2 || cached.FetchedCount != 0 || cached.CareerPeaks.FirstOrDefault()?.PeakRank != "大师 3")
+                throw new InvalidOperationException("SeasonRanks disk cache persistence failed.");
+        }
+    }
+
     private static void CheckUpgradeApi(HttpClient http, string baseUrl, MetadataStore store, string dataDir)
     {
         using var state = JsonDocument.Parse(http.GetStringAsync(baseUrl + "api/update/state").GetAwaiter().GetResult());
         if (state.RootElement.GetProperty("status").GetString() != "idle" ||
-            state.RootElement.GetProperty("currentVersion").GetString() != "1.5.0")
+            state.RootElement.GetProperty("currentVersion").GetString() != "1.5.1")
             throw new InvalidOperationException("GET /api/update/state failed.");
 
         using var ignore = http.PostAsJsonAsync(baseUrl + "api/update/ignore", new { version = "9.9.9" }).GetAwaiter().GetResult();

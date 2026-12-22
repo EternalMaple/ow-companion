@@ -45,6 +45,7 @@ import { FriendsDrawer } from './FriendsDrawer';
 import { HeroStatsPanel } from './HeroStatsPanel';
 import { MatchDetailSheet } from './MatchDetailSheet';
 import { ReportPanel } from './ReportPanel';
+import { SeasonRanksModal } from './SeasonRanksModal';
 import {
   clearStatsHistory,
   findLinkedPotgVideos,
@@ -191,6 +192,8 @@ export function StatsWorkspace({
   const [friendsOpen, setFriendsOpen] = useState(false);
   const [compareOpen, setCompareOpen] = useState(false);
   const [compareTarget, setCompareTarget] = useState<{ battleTag: string; customerToken?: string } | null>(null);
+  const [seasonRanksOpen, setSeasonRanksOpen] = useState(false);
+  const [resettingCooldown, setResettingCooldown] = useState(false);
 
   // Monotonic sequence counters for race-condition isolation
   const playerReqSeqRef = useRef(0);
@@ -213,10 +216,31 @@ export function StatsWorkspace({
   useEffect(() => {
     if (cooldownLeft <= 0) return;
     const t = window.setInterval(() => {
-      setCooldownLeft((prev) => (prev <= 1 ? 0 : prev - 1));
+      setCooldownLeft((prev) => {
+        if (prev <= 1) {
+          onAuthChanged();
+          return 0;
+        }
+        return prev - 1;
+      });
     }, 1000);
     return () => window.clearInterval(t);
-  }, [cooldownLeft > 0]);
+  }, [cooldownLeft > 0, onAuthChanged]);
+
+  const handleResetCooldown = async () => {
+    setResettingCooldown(true);
+    try {
+      await apiPost('/api/dashen/reset-cooldown', {});
+      setCooldownLeft(0);
+      setError('');
+      onAuthChanged();
+      toast('已解除冷却限制，可重新查询', 'info');
+    } catch (err) {
+      toast(err instanceof ApiError ? err.message : '解除冷却失败', 'error');
+    } finally {
+      setResettingCooldown(false);
+    }
+  };
 
   const loadAuxData = useCallback(async () => {
     try {
@@ -248,6 +272,7 @@ export function StatsWorkspace({
         const nextMode = modeParam === 'leisure' ? 'leisure' : 'sport';
         setGameMode(nextMode);
         if (seaParam) setSeason(seaParam);
+        if (tag) setSearchInput(tag);
         pendingPopupTargetRef.current = {
           battleTag: tag,
           customerToken: token,
@@ -468,6 +493,7 @@ export function StatsWorkspace({
     if (!isStandalonePopup || !authStatus?.authorized || !pendingPopupTargetRef.current) return;
     const target = pendingPopupTargetRef.current;
     pendingPopupTargetRef.current = null;
+    if (target.battleTag) setSearchInput(target.battleTag);
     queryPlayer(target, {
       modeOverride: target.gameMode ?? gameMode,
       seasonOverride: target.season ?? season,
@@ -476,10 +502,11 @@ export function StatsWorkspace({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isStandalonePopup, authStatus?.authorized]);
 
-  // Standalone popup hook from PlayerStatsWindow.cs (with pending queue)
+  // Standalone popup hook from PlayerStatsWindow.cs (consumes __pendingPlayerWindowTarget if injected early)
   useEffect(() => {
     const w = window as unknown as {
       __openPlayerWindowTarget?: (target: { battleTag?: string; customerToken?: string; gameMode?: string; season?: string }) => void;
+      __pendingPlayerWindowTarget?: { battleTag?: string; customerToken?: string; gameMode?: string; season?: string } | null;
     };
     const handler = (target: { battleTag?: string; customerToken?: string; gameMode?: string; season?: string }) => {
       if (!target) return;
@@ -488,6 +515,7 @@ export function StatsWorkspace({
       const nextSea = typeof target.season === 'string' ? target.season : season;
       if (nextMode !== gameMode) setGameMode(nextMode);
       if (nextSea !== season) setSeason(nextSea);
+      if (target.battleTag) setSearchInput(target.battleTag);
       const qTarget: QueryTarget = {
         battleTag: target.battleTag || '',
         customerToken: target.customerToken || '',
@@ -499,15 +527,20 @@ export function StatsWorkspace({
         pendingPopupTargetRef.current = qTarget;
         return;
       }
-      queryPlayer(qTarget, { modeOverride: nextMode, seasonOverride: nextSea, pushBack: true });
+      queryPlayer(qTarget, { modeOverride: nextMode, seasonOverride: nextSea, pushBack: !!overview });
     };
     w.__openPlayerWindowTarget = handler;
+    if (w.__pendingPlayerWindowTarget) {
+      const early = w.__pendingPlayerWindowTarget;
+      w.__pendingPlayerWindowTarget = null;
+      handler(early);
+    }
     return () => {
       if (w.__openPlayerWindowTarget === handler) {
         delete w.__openPlayerWindowTarget;
       }
     };
-  }, [authStatus?.authorized, gameMode, queryPlayer, season]);
+  }, [authStatus?.authorized, gameMode, overview, queryPlayer, season]);
 
   // Auto-refresh interval (15s, pauses when inactive/hidden/403/cooldown)
   useEffect(() => {
@@ -1067,14 +1100,21 @@ export function StatsWorkspace({
       )}
 
       {/* Rate-limit / 403 / error alert banner */}
-      {(authStatus?.blocked403 || cooldownLeft > 0 || error) && (
+      {(cooldownLeft > 0 || error) && (
         <div className="flex items-center gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-200">
           <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
           <span className="flex-1 tabular-nums">
-            {authStatus?.blocked403
-              ? `网易大神接口触发 403/429 保护冷却，剩余约 ${cooldownLeft} 秒，请稍后再试。`
-              : error || `请求冷却中，剩余 ${cooldownLeft} 秒`}
+            {cooldownLeft > 0
+              ? authStatus?.blocked403
+                ? `网易大神接口触发 403 风控保护，自动冷却剩余 ${cooldownLeft} 秒（到期自动恢复）。`
+                : `网易大神接口触发限流保护 (429)，冷却剩余 ${cooldownLeft} 秒，请稍后再试。`
+              : error}
           </span>
+          {(cooldownLeft > 0 || authStatus?.blocked403) && (
+            <Button variant="outline" size="xs" onClick={handleResetCooldown} disabled={resettingCooldown}>
+              解除冷却
+            </Button>
+          )}
         </div>
       )}
 
@@ -1504,13 +1544,24 @@ export function StatsWorkspace({
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between px-0.5">
                   <span className="text-[11px] font-semibold text-zinc-300">职责段位</span>
-                  <button
-                    type="button"
-                    onClick={() => setRankDetailsExpanded((v) => !v)}
-                    className="text-[10.5px] text-amber-300/90 hover:text-amber-200 cursor-pointer"
-                  >
-                    {rankDetailsExpanded ? '收起' : '详情'}
-                  </button>
+                  <div className="flex items-center gap-2.5">
+                    {overview && (
+                      <button
+                        type="button"
+                        onClick={() => setSeasonRanksOpen(true)}
+                        className="text-[10.5px] text-sky-300 hover:text-sky-200 cursor-pointer"
+                      >
+                        全赛季汇总
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setRankDetailsExpanded((v) => !v)}
+                      className="text-[10.5px] text-amber-300/90 hover:text-amber-200 cursor-pointer"
+                    >
+                      {rankDetailsExpanded ? '收起' : '详情'}
+                    </button>
+                  </div>
                 </div>
                 {overview?.rankFallbackSeason && (
                   <div className="rounded border border-amber-500/25 bg-amber-500/8 px-2 py-1 text-[10px] text-amber-200">
@@ -1698,6 +1749,17 @@ export function StatsWorkspace({
         season={season}
         bookmarks={bookmarks}
         friends={friendsCache}
+      />
+
+      {/* All-Season Competitive Rank History Modal */}
+      <SeasonRanksModal
+        open={seasonRanksOpen}
+        onClose={() => setSeasonRanksOpen(false)}
+        battleTag={overview?.battleTag || currentTarget.battleTag || ''}
+        customerToken={overview?.customerToken || currentTarget.customerToken || ''}
+        bnetId={overview?.bnetId || ''}
+        isSelf={currentTarget.self}
+        onAuthChanged={onAuthChanged}
       />
     </div>
   );

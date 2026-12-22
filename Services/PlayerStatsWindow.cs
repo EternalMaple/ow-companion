@@ -93,7 +93,7 @@ public sealed class PlayerStatsWindow : Form
             _webView.CoreWebView2.NavigationCompleted += OnNavigationCompleted;
             _webViewReady = true;
 
-            var targetUrl = _baseUrl.TrimEnd('/') + "/?view=player";
+            var targetUrl = BuildTargetUrl(_pendingTarget);
             _webView.CoreWebView2.Navigate(targetUrl);
         }
         catch (Exception ex)
@@ -110,6 +110,22 @@ public sealed class PlayerStatsWindow : Form
                 Close();
             }
         }
+    }
+
+    private string BuildTargetUrl(DashenPlayerWindowRequest? req)
+    {
+        var basePath = _baseUrl.TrimEnd('/') + "/?view=player";
+        if (req == null) return basePath;
+        var parts = new List<string>(5) { "view=player" };
+        if (!string.IsNullOrWhiteSpace(req.BattleTag))
+            parts.Add("battleTag=" + Uri.EscapeDataString(req.BattleTag.Trim()));
+        if (!string.IsNullOrWhiteSpace(req.CustomerToken))
+            parts.Add("customerToken=" + Uri.EscapeDataString(req.CustomerToken.Trim()));
+        if (!string.IsNullOrWhiteSpace(req.GameMode))
+            parts.Add("gameMode=" + Uri.EscapeDataString(req.GameMode.Trim()));
+        if (!string.IsNullOrWhiteSpace(req.Season))
+            parts.Add("season=" + Uri.EscapeDataString(req.Season.Trim()));
+        return _baseUrl.TrimEnd('/') + "/?" + string.Join("&", parts);
     }
 
     private void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
@@ -131,7 +147,8 @@ public sealed class PlayerStatsWindow : Form
             var json = JsonSerializer.Serialize(req, JsonOpts)
                 .Replace("\u2028", "\\u2028", StringComparison.Ordinal)
                 .Replace("\u2029", "\\u2029", StringComparison.Ordinal);
-            var script = $"window.__openPlayerWindowTarget && window.__openPlayerWindowTarget({json});";
+            // 始终先写入 window.__pendingPlayerWindowTarget，避免 React ESM 异步挂载晚于 NavigationCompleted 导致目标丢失。
+            var script = $"(function(t){{window.__pendingPlayerWindowTarget=t;if(typeof window.__openPlayerWindowTarget==='function'){{window.__openPlayerWindowTarget(t);}}}})({json});";
             await _webView.CoreWebView2.ExecuteScriptAsync(script);
         }
         catch

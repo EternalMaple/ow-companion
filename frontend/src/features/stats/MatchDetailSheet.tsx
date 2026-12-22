@@ -114,8 +114,12 @@ function TeamTable({
           cell: (info) => {
             const p = info.row.original;
             const icon = safeImageUrl(p.heroIcon);
+            const isOtherRoleFallback = !!(p.isRanked && p.rankRoleName);
+            const rankParts = [p.rankText];
+            if (p.rankRoleName) rankParts.push(p.rankRoleName);
+            if (p.rankSeason) rankParts.push(`S${p.rankSeason}`);
             const rankBadgeText = p.isRanked && p.rankText
-              ? `${p.rankText}${p.rankSeason ? ` · S${p.rankSeason}` : ''}`
+              ? rankParts.filter(Boolean).join(' · ')
               : p.rankText || '';
             return (
               <div className="flex items-center gap-2 min-w-[185px]">
@@ -154,10 +158,17 @@ function TeamTable({
                     <span>{p.heroName || '-'}</span>
                     {rankBadgeText && (
                       <span
+                        title={
+                          isOtherRoleFallback
+                            ? `该玩家本局游玩职责暂无段位，以下为其他职责参考段位（${p.rankRoleName}）`
+                            : undefined
+                        }
                         className={`rounded border px-1 leading-4 text-[9.5px] ${
-                          p.isRanked
-                            ? 'border-amber-500/35 bg-amber-500/10 text-amber-200'
-                            : 'border-zinc-700/80 bg-zinc-900 text-zinc-500'
+                          isOtherRoleFallback
+                            ? 'border-sky-500/35 bg-sky-500/10 text-sky-200'
+                            : p.isRanked
+                              ? 'border-amber-500/35 bg-amber-500/10 text-amber-200'
+                              : 'border-zinc-700/80 bg-zinc-900 text-zinc-500'
                         }`}
                       >
                         {rankBadgeText}
@@ -465,8 +476,8 @@ export function MatchDetailSheet({
     setRanksLoading(true);
     try {
       const resp = await apiPost<{
-        ranks?: Record<string, { rankText: string; rankSeason: string; isRanked: boolean }>;
-        cacheHits?: number;
+        ranks?: Record<string, { rankText: string; rankSeason: string; rankRoleName?: string; isRanked: boolean }>;
+        fromCacheCount?: number;
         fetchedCount?: number;
         notice?: string;
       }>(
@@ -490,7 +501,13 @@ export function MatchDetailSheet({
         const hit = map[p.customerToken] || map[p.bnetId] || map[p.battleTag];
         if (!hit || !hit.rankText) return p;
         updatedCount++;
-        return { ...p, rankText: hit.rankText, rankSeason: hit.rankSeason, isRanked: hit.isRanked };
+        return {
+          ...p,
+          rankText: hit.rankText,
+          rankSeason: hit.rankSeason,
+          rankRoleName: hit.rankRoleName || '',
+          isRanked: hit.isRanked,
+        };
       };
       setDetail((prev) => {
         if (!prev || prev.matchId !== reqMatchId) return prev;
@@ -500,8 +517,8 @@ export function MatchDetailSheet({
           enemies: (prev.enemies || []).map(applyRank),
         };
       });
-      const cachePart = typeof resp.cacheHits === 'number' || typeof resp.fetchedCount === 'number'
-        ? ` · 缓存命中 ${resp.cacheHits ?? 0} / 新查 ${resp.fetchedCount ?? 0}`
+      const cachePart = typeof resp.fromCacheCount === 'number' || typeof resp.fetchedCount === 'number'
+        ? ` · 缓存命中 ${resp.fromCacheCount ?? 0} / 新查 ${resp.fetchedCount ?? 0}`
         : '';
       const noticePart = resp.notice ? `（${resp.notice}）` : '';
       toast(`补全 ${updatedCount} 人${cachePart}${noticePart}`, updatedCount > 0 ? 'success' : 'info');

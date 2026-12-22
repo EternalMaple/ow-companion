@@ -1307,6 +1307,38 @@ public sealed class LocalApiServer : IDisposable
                 }
                 break;
             }
+            case ("POST", "/api/dashen/season-ranks"):
+            {
+                var cred = _dashenStore.Load();
+                if (cred == null)
+                {
+                    await WriteJsonAsync(res, 401, new { error = "请先登录网易大神账号后再查看全赛季段位汇总。" }, ct);
+                    return;
+                }
+                var body = await ReadJsonAsync<DashenSeasonRanksRequest>(req, ct);
+                if (body == null)
+                {
+                    await WriteJsonAsync(res, 400, new { error = "查询参数格式错误" }, ct);
+                    return;
+                }
+                try
+                {
+                    var seasonRanks = await _dashenClient.QuerySeasonRanksAsync(cred, body, ct);
+                    await WriteJsonAsync(res, 200, seasonRanks, ct);
+                }
+                catch (DashenApiException ex)
+                {
+                    await WriteJsonAsync(res, MapDashenStatusCode(ex.StatusCode), new { error = ex.Message }, ct);
+                }
+                break;
+            }
+            case ("POST", "/api/dashen/reset-cooldown"):
+            {
+                _dashenClient.ResetGuardCooldown();
+                var (blocked403, cooldownSec) = _dashenClient.GetGuardState();
+                await WriteJsonAsync(res, 200, new { ok = true, blocked403, cooldownRemainingSec = cooldownSec }, ct);
+                break;
+            }
             case ("GET", "/api/dashen/encounters"):
             {
                 var cred = _dashenStore.Load();

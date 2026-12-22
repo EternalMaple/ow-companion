@@ -8,10 +8,10 @@ public static class DashenCatalog
 {
     private const string ResourceName = "OwPotgManager.Data.dashen_catalog.json";
 
-    public sealed record HeroCatalogInfo(string HeroGuid, string HeroName, string RoleKey, string RoleName);
+    public sealed record HeroCatalogInfo(string HeroGuid, string HeroName, string RoleKey, string RoleName, string IconUrl = "");
     public sealed record MapCatalogInfo(string MapGuid, string MapName, string MapModeZh);
 
-    private sealed record HeroEntry(string Key, string NameZh, string RoleKey, string RoleName, string PrimaryGuid);
+    private sealed record HeroEntry(string Key, string NameZh, string RoleKey, string RoleName, string PrimaryGuid, string IconUrl);
     private sealed record MapEntry(string Key, string NameZh, string ModeZh, string PrimaryGuid);
 
     private sealed class CatalogIndex
@@ -47,7 +47,7 @@ public static class DashenCatalog
 
         if (!string.IsNullOrEmpty(trimmedGuid) && index.HeroByGuid.TryGetValue(trimmedGuid, out var byGuid))
         {
-            return new HeroCatalogInfo(trimmedGuid, byGuid.NameZh, byGuid.RoleKey, byGuid.RoleName);
+            return new HeroCatalogInfo(trimmedGuid, byGuid.NameZh, byGuid.RoleKey, byGuid.RoleName, byGuid.IconUrl);
         }
 
         if (TryLookupByAliases(index.HeroByAlias, trimmedName, out var byName))
@@ -55,17 +55,20 @@ public static class DashenCatalog
             var resolvedGuid = !string.IsNullOrEmpty(trimmedGuid) && IsOpaqueGuid(trimmedGuid)
                 ? trimmedGuid
                 : byName.PrimaryGuid;
-            return new HeroCatalogInfo(resolvedGuid, byName.NameZh, byName.RoleKey, byName.RoleName);
+            return new HeroCatalogInfo(resolvedGuid, byName.NameZh, byName.RoleKey, byName.RoleName, byName.IconUrl);
         }
 
         if (TryLookupByAliases(index.HeroByAlias, trimmedGuid, out var byGuidAsAlias))
         {
-            return new HeroCatalogInfo(byGuidAsAlias.PrimaryGuid, byGuidAsAlias.NameZh, byGuidAsAlias.RoleKey, byGuidAsAlias.RoleName);
+            return new HeroCatalogInfo(byGuidAsAlias.PrimaryGuid, byGuidAsAlias.NameZh, byGuidAsAlias.RoleKey, byGuidAsAlias.RoleName, byGuidAsAlias.IconUrl);
         }
 
         var safeName = IsOpaqueGuid(trimmedName) ? string.Empty : trimmedName;
-        return new HeroCatalogInfo(trimmedGuid, safeName, string.Empty, string.Empty);
+        return new HeroCatalogInfo(trimmedGuid, safeName, string.Empty, string.Empty, string.Empty);
     }
+
+    public static string ResolveHeroIcon(string? heroGuid, string? heroName = null) =>
+        ResolveHero(heroGuid, heroName).IconUrl;
 
     public static MapCatalogInfo ResolveMap(string? mapGuid, string? mapName = null)
     {
@@ -222,8 +225,9 @@ public static class DashenCatalog
                 var (roleKey, roleName) = MapRole(GetStringProperty(val, "role"));
                 var ids = GetStringArray(val, "ids");
                 var primaryGuid = ids.Count > 0 ? ids[0] : string.Empty;
+                var iconUrl = GetStringProperty(val, "source_url");
 
-                var entry = new HeroEntry(prop.Name, nameZh, roleKey, roleName, primaryGuid);
+                var entry = new HeroEntry(prop.Name, nameZh, roleKey, roleName, primaryGuid, iconUrl);
 
                 foreach (var id in ids)
                 {

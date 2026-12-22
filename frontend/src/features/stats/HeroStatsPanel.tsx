@@ -21,7 +21,49 @@ import {
   type QueueKey,
 } from './statsHelpers';
 
-const colHelper = createColumnHelper<DashenHeroStatDto>();
+interface HeroStatRow extends DashenHeroStatDto {
+  mKills: number;
+  mAssists: number;
+  mDeaths: number;
+  mFinalHits: number;
+  mHeroDamage: number;
+  mHealing: number;
+  mResistDamage: number;
+}
+
+const colHelper = createColumnHelper<HeroStatRow>();
+
+function pickHeroMetric(
+  h: DashenHeroStatDto,
+  metricMode: 'avg' | 'per10' | 'total',
+  key: 'kills' | 'assists' | 'deaths' | 'finalHits' | 'heroDamage' | 'healing' | 'resistDamage',
+): number {
+  if (metricMode === 'total') return Number(h[key]) || 0;
+  if (metricMode === 'per10') {
+    let v = 0;
+    if (key === 'kills') v = h.per10Kills;
+    else if (key === 'assists') v = h.per10Assists;
+    else if (key === 'deaths') v = h.per10Deaths;
+    else if (key === 'finalHits') v = h.per10FinalHits;
+    else if (key === 'heroDamage') v = h.per10HeroDamage;
+    else if (key === 'healing') v = h.per10Healing;
+    else v = h.per10ResistDamage;
+    if (v > 0) return v;
+    if (h.playTimeSec > 0 && h[key] > 0) return (h[key] / h.playTimeSec) * 600;
+    return 0;
+  }
+  let v = 0;
+  if (key === 'kills') v = h.aveKills;
+  else if (key === 'assists') v = h.aveAssists;
+  else if (key === 'deaths') v = h.aveDeaths;
+  else if (key === 'finalHits') v = h.aveFinalHits;
+  else if (key === 'heroDamage') v = h.aveHeroDamage;
+  else if (key === 'healing') v = h.aveHealing;
+  else v = h.aveResistDamage;
+  if (v > 0) return v;
+  if (h.games > 0 && h[key] > 0) return h[key] / h.games;
+  return 0;
+}
 
 export function HeroStatsPanel({ heroStats }: { heroStats: DashenHeroStatDto[] }) {
   const [queueFilter, setQueueFilter] = useState<'all' | QueueKey>('all');
@@ -43,33 +85,21 @@ export function HeroStatsPanel({ heroStats }: { heroStats: DashenHeroStatDto[] }
     });
   }, [heroStats, queueFilter, roleFilter, search]);
 
-  const pickVal = (h: DashenHeroStatDto, key: 'kills' | 'assists' | 'deaths' | 'finalHits' | 'heroDamage' | 'healing' | 'resistDamage') => {
-    if (metricMode === 'total') return Number(h[key]) || 0;
-    if (metricMode === 'per10') {
-      let v = 0;
-      if (key === 'kills') v = h.per10Kills;
-      else if (key === 'assists') v = h.per10Assists;
-      else if (key === 'deaths') v = h.per10Deaths;
-      else if (key === 'finalHits') v = h.per10FinalHits;
-      else if (key === 'heroDamage') v = h.per10HeroDamage;
-      else if (key === 'healing') v = h.per10Healing;
-      else v = h.per10ResistDamage;
-      if (v > 0) return v;
-      if (h.playTimeSec > 0 && h[key] > 0) return (h[key] / h.playTimeSec) * 600;
-      return 0;
-    }
-    let v = 0;
-    if (key === 'kills') v = h.aveKills;
-    else if (key === 'assists') v = h.aveAssists;
-    else if (key === 'deaths') v = h.aveDeaths;
-    else if (key === 'finalHits') v = h.aveFinalHits;
-    else if (key === 'heroDamage') v = h.aveHeroDamage;
-    else if (key === 'healing') v = h.aveHealing;
-    else v = h.aveResistDamage;
-    if (v > 0) return v;
-    if (h.games > 0 && h[key] > 0) return h[key] / h.games;
-    return 0;
-  };
+  // 每次切换 metricMode 重新投影 data 引用，避免 TanStack Table row._valuesCache 复用旧口径缓存。
+  const tableRows = useMemo<HeroStatRow[]>(
+    () =>
+      filtered.map((h) => ({
+        ...h,
+        mKills: pickHeroMetric(h, metricMode, 'kills'),
+        mAssists: pickHeroMetric(h, metricMode, 'assists'),
+        mDeaths: pickHeroMetric(h, metricMode, 'deaths'),
+        mFinalHits: pickHeroMetric(h, metricMode, 'finalHits'),
+        mHeroDamage: pickHeroMetric(h, metricMode, 'heroDamage'),
+        mHealing: pickHeroMetric(h, metricMode, 'healing'),
+        mResistDamage: pickHeroMetric(h, metricMode, 'resistDamage'),
+      })),
+    [filtered, metricMode],
+  );
 
   const columns = useMemo(() => {
     const digits = metricMode === 'total' ? 0 : 1;
@@ -154,37 +184,37 @@ export function HeroStatsPanel({ heroStats }: { heroStats: DashenHeroStatDto[] }
           );
         },
       }),
-      colHelper.accessor((h) => pickVal(h, 'kills'), {
+      colHelper.accessor('mKills', {
         id: 'kills',
         header: '消灭',
         cell: (info) => <span className="tabular-nums text-zinc-200">{formatNumber(info.getValue(), digits)}</span>,
       }),
-      colHelper.accessor((h) => pickVal(h, 'assists'), {
+      colHelper.accessor('mAssists', {
         id: 'assists',
         header: '助攻',
         cell: (info) => <span className="tabular-nums text-zinc-300">{formatNumber(info.getValue(), digits)}</span>,
       }),
-      colHelper.accessor((h) => pickVal(h, 'deaths'), {
+      colHelper.accessor('mDeaths', {
         id: 'deaths',
         header: '死亡',
         cell: (info) => <span className="tabular-nums text-zinc-400">{formatNumber(info.getValue(), digits)}</span>,
       }),
-      colHelper.accessor((h) => pickVal(h, 'finalHits'), {
+      colHelper.accessor('mFinalHits', {
         id: 'finalHits',
         header: '终结',
         cell: (info) => <span className="tabular-nums text-zinc-300">{formatNumber(info.getValue(), digits)}</span>,
       }),
-      colHelper.accessor((h) => pickVal(h, 'heroDamage'), {
+      colHelper.accessor('mHeroDamage', {
         id: 'heroDamage',
         header: '伤害',
         cell: (info) => <span className="tabular-nums text-zinc-200">{formatNumber(info.getValue())}</span>,
       }),
-      colHelper.accessor((h) => pickVal(h, 'healing'), {
+      colHelper.accessor('mHealing', {
         id: 'healing',
         header: '治疗',
         cell: (info) => <span className="tabular-nums text-zinc-300">{formatNumber(info.getValue())}</span>,
       }),
-      colHelper.accessor((h) => pickVal(h, 'resistDamage'), {
+      colHelper.accessor('mResistDamage', {
         id: 'resistDamage',
         header: '抵挡',
         cell: (info) => <span className="tabular-nums text-zinc-400">{formatNumber(info.getValue())}</span>,
@@ -208,7 +238,7 @@ export function HeroStatsPanel({ heroStats }: { heroStats: DashenHeroStatDto[] }
   }, [metricMode, queueFilter]);
 
   const table = useReactTable({
-    data: filtered,
+    data: tableRows,
     columns,
     state: { sorting },
     onSortingChange: setSorting,
@@ -232,13 +262,13 @@ export function HeroStatsPanel({ heroStats }: { heroStats: DashenHeroStatDto[] }
         h.wins,
         h.playTimeSec,
         formatPct(h.winRate, 1),
-        pickVal(h, 'kills').toFixed(digits),
-        pickVal(h, 'assists').toFixed(digits),
-        pickVal(h, 'deaths').toFixed(digits),
-        pickVal(h, 'finalHits').toFixed(digits),
-        Math.round(pickVal(h, 'heroDamage')),
-        Math.round(pickVal(h, 'healing')),
-        Math.round(pickVal(h, 'resistDamage')),
+        h.mKills.toFixed(digits),
+        h.mAssists.toFixed(digits),
+        h.mDeaths.toFixed(digits),
+        h.mFinalHits.toFixed(digits),
+        Math.round(h.mHeroDamage),
+        Math.round(h.mHealing),
+        Math.round(h.mResistDamage),
         h.weaponAccuracy > 0 ? formatPct(h.weaponAccuracy, 1) : '-',
         h.critAccuracy > 0 ? formatPct(h.critAccuracy, 1) : '-',
       ]),
