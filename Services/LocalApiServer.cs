@@ -1155,7 +1155,7 @@ public sealed class LocalApiServer : IDisposable
                 }
                 catch (DashenApiException ex)
                 {
-                    await WriteJsonAsync(res, MapDashenStatusCode(ex.StatusCode), new { error = ex.Message }, ct);
+                    await WriteJsonAsync(res, MapDashenStatusCode(ex.StatusCode), new { error = ex.Message, businessRestriction = ex.IsBusinessRestriction }, ct);
                 }
                 break;
             }
@@ -1177,7 +1177,7 @@ public sealed class LocalApiServer : IDisposable
                 }
                 catch (DashenApiException ex)
                 {
-                    await WriteJsonAsync(res, MapDashenStatusCode(ex.StatusCode), new { error = ex.Message }, ct);
+                    await WriteJsonAsync(res, MapDashenStatusCode(ex.StatusCode), new { error = ex.Message, businessRestriction = ex.IsBusinessRestriction }, ct);
                 }
                 break;
             }
@@ -1202,7 +1202,7 @@ public sealed class LocalApiServer : IDisposable
                 }
                 catch (DashenApiException ex)
                 {
-                    await WriteJsonAsync(res, MapDashenStatusCode(ex.StatusCode), new { error = ex.Message }, ct);
+                    await WriteJsonAsync(res, MapDashenStatusCode(ex.StatusCode), new { error = ex.Message, businessRestriction = ex.IsBusinessRestriction }, ct);
                 }
                 break;
             }
@@ -1224,7 +1224,7 @@ public sealed class LocalApiServer : IDisposable
                 }
                 catch (DashenApiException ex)
                 {
-                    await WriteJsonAsync(res, MapDashenStatusCode(ex.StatusCode), new { error = ex.Message }, ct);
+                    await WriteJsonAsync(res, MapDashenStatusCode(ex.StatusCode), new { error = ex.Message, businessRestriction = ex.IsBusinessRestriction }, ct);
                 }
                 break;
             }
@@ -1244,7 +1244,7 @@ public sealed class LocalApiServer : IDisposable
                 }
                 catch (DashenApiException ex)
                 {
-                    await WriteJsonAsync(res, MapDashenStatusCode(ex.StatusCode), new { error = ex.Message }, ct);
+                    await WriteJsonAsync(res, MapDashenStatusCode(ex.StatusCode), new { error = ex.Message, businessRestriction = ex.IsBusinessRestriction }, ct);
                 }
                 break;
             }
@@ -1265,7 +1265,7 @@ public sealed class LocalApiServer : IDisposable
                 }
                 catch (DashenApiException ex)
                 {
-                    await WriteJsonAsync(res, MapDashenStatusCode(ex.StatusCode), new { error = ex.Message }, ct);
+                    await WriteJsonAsync(res, MapDashenStatusCode(ex.StatusCode), new { error = ex.Message, businessRestriction = ex.IsBusinessRestriction }, ct);
                 }
                 break;
             }
@@ -1303,7 +1303,7 @@ public sealed class LocalApiServer : IDisposable
                 }
                 catch (DashenApiException ex)
                 {
-                    await WriteJsonAsync(res, MapDashenStatusCode(ex.StatusCode), new { error = ex.Message }, ct);
+                    await WriteJsonAsync(res, MapDashenStatusCode(ex.StatusCode), new { error = ex.Message, businessRestriction = ex.IsBusinessRestriction }, ct);
                 }
                 break;
             }
@@ -1328,7 +1328,7 @@ public sealed class LocalApiServer : IDisposable
                 }
                 catch (DashenApiException ex)
                 {
-                    await WriteJsonAsync(res, MapDashenStatusCode(ex.StatusCode), new { error = ex.Message }, ct);
+                    await WriteJsonAsync(res, MapDashenStatusCode(ex.StatusCode), new { error = ex.Message, businessRestriction = ex.IsBusinessRestriction }, ct);
                 }
                 break;
             }

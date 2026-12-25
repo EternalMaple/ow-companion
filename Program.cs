@@ -433,10 +433,10 @@ internal static class Program
                 {
                     Ok = true,
                     HasUpdate = false,
-                    CurrentVersion = "1.5.1",
+                    CurrentVersion = "1.5.2",
                     Edition = "Lite",
-                    LatestVersion = "1.5.1",
-                    Message = "当前已是最新版本（v1.5.1 · Lite）"
+                    LatestVersion = "1.5.2",
+                    Message = "当前已是最新版本（v1.5.2 · Lite）"
                 }),
                 openPlayerWindow: req => capturedPlayerWindow = req);
             server.Start();
@@ -459,7 +459,7 @@ internal static class Program
                 var statusRoot = statusDoc.RootElement;
                 var appVersion = statusRoot.GetProperty("appVersion").GetString();
                 var appEdition = statusRoot.GetProperty("appEdition").GetString();
-                if (appVersion != "1.5.1" || appEdition is not ("Lite" or "Full"))
+                if (appVersion != "1.5.2" || appEdition is not ("Lite" or "Full"))
                     throw new InvalidOperationException($"Unexpected appVersion/appEdition in /api/status: {appVersion} / {appEdition}");
             }
 
@@ -473,8 +473,8 @@ internal static class Program
                 var uRoot = updateCheckDoc.RootElement;
                 if (!uRoot.GetProperty("ok").GetBoolean() ||
                     uRoot.GetProperty("hasUpdate").GetBoolean() ||
-                    uRoot.GetProperty("currentVersion").GetString() != "1.5.1" ||
-                    uRoot.GetProperty("message").GetString() != "当前已是最新版本（v1.5.1 · Lite）")
+                    uRoot.GetProperty("currentVersion").GetString() != "1.5.2" ||
+                    uRoot.GetProperty("message").GetString() != "当前已是最新版本（v1.5.2 · Lite）")
                     throw new InvalidOperationException($"POST /api/update/check response unexpected: {updateCheckJson}");
             }
 
@@ -2206,13 +2206,113 @@ internal static class Program
             if (cached.CacheHits != 2 || cached.FetchedCount != 0 || cached.CareerPeaks.FirstOrDefault()?.PeakRank != "大师 3")
                 throw new InvalidOperationException("SeasonRanks disk cache persistence failed.");
         }
+
+        // 6. 业务权限 403（游戏活跃不足，暂时无法查看他人战绩）不触发全局 90 秒熔断，不影响本人查询与本地已缓存段位展示
+        var bizDir = Path.Combine(tempRoot, "v152-biz403");
+        var bizCalls = 0;
+        using (var bizClient = new DashenStatsClient(bizDir, new MockDashenHttpHandler(url =>
+        {
+            bizCalls++;
+            if (url.Contains("token=tok_other_blocked", StringComparison.Ordinal) ||
+                url.Contains("token=tok_other_second", StringComparison.Ordinal))
+            {
+                return (HttpStatusCode.Forbidden, """{"code":403,"errMsg":"游戏活跃不足，暂时无法查看他人战绩"}""");
+            }
+            if (url.Contains("token=tok_self_ok", StringComparison.Ordinal))
+            {
+                if (url.Contains("queryCard", StringComparison.Ordinal))
+                    return (HttpStatusCode.OK, """{"code":0,"data":{"name":"Self#1001","bnetId":"10001","customerToken":"tok_self_ok"}}""");
+                if (url.Contains("queryCountInfo", StringComparison.Ordinal))
+                    return (HttpStatusCode.OK, """{"code":0,"data":{"guideCountData":[{"roleType":"dps","lastRankInfo":{"rankName":"Diamond","rankSubTier":3},"matchSum":12,"winRate":"58.3"}]}}""");
+                if (url.Contains("queryMatchList", StringComparison.Ordinal))
+                    return (HttpStatusCode.OK, """{"code":0,"data":{"matchList":[]}}""");
+            }
+            return (HttpStatusCode.Forbidden, """{"code":403,"errMsg":"WAF risk control"}""");
+        })))
+        {
+            // 先查本人以写入本地段位缓存
+            var selfOk = bizClient.QueryPlayerOverviewAsync(cred, new DashenPlayerRequest
+            {
+                CustomerToken = "tok_self_ok",
+                GameMode = "sport",
+                Self = true
+            }, CancellationToken.None).GetAwaiter().GetResult();
+            if (selfOk.BattleTag != "Self#1001")
+                throw new InvalidOperationException("Self query baseline failed.");
+
+            // 查他人命中业务 403：应透传原文且不触发全局 _blocked403
+            DashenApiException? bizEx = null;
+            try
+            {
+                bizClient.QueryPlayerOverviewAsync(cred, new DashenPlayerRequest
+                {
+                    CustomerToken = "tok_other_blocked",
+                    GameMode = "sport"
+                }, CancellationToken.None).GetAwaiter().GetResult();
+            }
+            catch (DashenApiException ex) { bizEx = ex; }
+
+            var (bizBlocked, bizRem) = bizClient.GetGuardState();
+            if (bizEx == null || !bizEx.IsBusinessRestriction ||
+                !bizEx.Message.Contains("游戏活跃不足", StringComparison.Ordinal) ||
+                bizBlocked || bizRem != 0)
+            {
+                throw new InvalidOperationException($"Business 403 should not trip global guard: blocked={bizBlocked}, rem={bizRem}, msg={bizEx?.Message}");
+            }
+
+            // 补查对局段位：即使未缓存路人在前触发业务 403，排在后面的已缓存玩家仍应返回，且不继续请求第二个未缓存路人
+            var callsBeforeMatchRanks = bizCalls;
+            var mrResp = bizClient.QueryMatchRanksAsync(cred, new DashenMatchRanksRequest
+            {
+                MatchId = "m_biz403",
+                Is6v6OrOpen = false,
+                Players =
+                [
+                    new DashenMatchRankTargetDto { CustomerToken = "tok_other_blocked", HeroName = "猎空", RoleName = "输出" },
+                    new DashenMatchRankTargetDto { CustomerToken = "tok_other_second", HeroName = "安娜", RoleName = "支援" },
+                    new DashenMatchRankTargetDto { CustomerToken = "tok_self_ok", BnetId = "10001", HeroName = "猎空", RoleName = "输出" }
+                ]
+            }, CancellationToken.None).GetAwaiter().GetResult();
+            if (mrResp.FromCacheCount != 1 ||
+                !mrResp.Ranks.TryGetValue("tok_self_ok", out var cachedSelfRank) || cachedSelfRank.RankText != "钻石 3" ||
+                (bizCalls - callsBeforeMatchRanks) != 1 ||
+                !mrResp.Notice.Contains("游戏活跃不足", StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"QueryMatchRanksAsync business-403 handling failed: cache={mrResp.FromCacheCount}, calls={bizCalls - callsBeforeMatchRanks}, notice={mrResp.Notice}");
+            }
+
+            // 紧接着查本人（强制刷新）应立即成功，不被连坐熔断
+            var selfAfter = bizClient.QueryPlayerOverviewAsync(cred, new DashenPlayerRequest
+            {
+                CustomerToken = "tok_self_ok",
+                GameMode = "sport",
+                Self = true,
+                Refresh = true
+            }, CancellationToken.None).GetAwaiter().GetResult();
+            if (selfAfter.BattleTag != "Self#1001")
+                throw new InvalidOperationException("Self query should remain working after business 403.");
+
+            // 非业务文案的真正风控 403 仍必须触发全局冷却保护
+            try
+            {
+                bizClient.QueryPlayerOverviewAsync(cred, new DashenPlayerRequest
+                {
+                    CustomerToken = "tok_waf_block",
+                    GameMode = "sport"
+                }, CancellationToken.None).GetAwaiter().GetResult();
+            }
+            catch (DashenApiException) { }
+            var (wafBlocked, wafRem) = bizClient.GetGuardState();
+            if (!wafBlocked || wafRem <= 0)
+                throw new InvalidOperationException("True WAF 403 must still trip global cooldown guard.");
+        }
     }
 
     private static void CheckUpgradeApi(HttpClient http, string baseUrl, MetadataStore store, string dataDir)
     {
         using var state = JsonDocument.Parse(http.GetStringAsync(baseUrl + "api/update/state").GetAwaiter().GetResult());
         if (state.RootElement.GetProperty("status").GetString() != "idle" ||
-            state.RootElement.GetProperty("currentVersion").GetString() != "1.5.1")
+            state.RootElement.GetProperty("currentVersion").GetString() != "1.5.2")
             throw new InvalidOperationException("GET /api/update/state failed.");
 
         using var ignore = http.PostAsJsonAsync(baseUrl + "api/update/ignore", new { version = "9.9.9" }).GetAwaiter().GetResult();

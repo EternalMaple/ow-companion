@@ -14,7 +14,12 @@ namespace OwPotgManager.Services;
 public sealed class DashenApiException : Exception
 {
     public int StatusCode { get; }
-    public DashenApiException(string message, int statusCode = 0) : base(message) => StatusCode = statusCode;
+    public bool IsBusinessRestriction { get; }
+    public DashenApiException(string message, int statusCode = 0, bool isBusinessRestriction = false) : base(message)
+    {
+        StatusCode = statusCode;
+        IsBusinessRestriction = isBusinessRestriction;
+    }
 }
 
 public sealed class DashenStatsClient : IDisposable
@@ -267,6 +272,16 @@ public sealed class DashenStatsClient : IDisposable
                 customerToken = selfCachedTok;
             }
 
+            if (string.IsNullOrWhiteSpace(customerToken) && isSelf && !string.IsNullOrWhiteSpace(cred.RoleId))
+            {
+                var selfLocalById = TryResolveSelfTokenByBnetIdFromLocalCache(cred.RoleId);
+                if (!string.IsNullOrWhiteSpace(selfLocalById))
+                {
+                    customerToken = selfLocalById;
+                    _selfCustomerTokenCache[cred.RoleId] = customerToken;
+                }
+            }
+
             JsonElement? lastSearchRoot = null;
             if (string.IsNullOrWhiteSpace(customerToken) && !string.IsNullOrWhiteSpace(btag))
             {
@@ -353,8 +368,15 @@ public sealed class DashenStatsClient : IDisposable
 
                     if (string.IsNullOrWhiteSpace(customerToken) && friendsResp != null)
                     {
-                        customerToken = await TryDiscoverSelfTokenFromFriendsAsync(
-                            cred, btag, exactName, mode, season, shareBundle, friendsResp, ct);
+                        try
+                        {
+                            customerToken = await TryDiscoverSelfTokenFromFriendsAsync(
+                                cred, btag, exactName, mode, season, shareBundle, friendsResp, ct);
+                        }
+                        catch (DashenApiException ex) when (ex.IsBusinessRestriction)
+                        {
+                            // 他人战绩受限时忽略，继续回退本人账号端点或战报概览
+                        }
                         if (!string.IsNullOrWhiteSpace(customerToken))
                         {
                             _selfCustomerTokenCache[cred.RoleId] = customerToken;
@@ -1028,13 +1050,23 @@ public sealed class DashenStatsClient : IDisposable
 
             if (resp.StatusCode == HttpStatusCode.Forbidden)
             {
+                var serverMsg = TryExtractErrorMessage(raw);
+                if (IsBusinessRestrictionMessage(serverMsg))
+                {
+                    throw new DashenApiException(
+                        $"网易大神限制：{serverMsg}（本人战绩与本地复盘不受影响）",
+                        403,
+                        isBusinessRestriction: true);
+                }
+
                 var sec = Math.Max(Blocked403CooldownSeconds, ParseRetryAfterSeconds(resp.Headers.RetryAfter));
                 lock (_guardLock)
                 {
                     _blocked403 = true;
                     _retryAfterUtc = DateTime.UtcNow.AddSeconds(sec);
                 }
-                throw new DashenApiException($"网易大神返回 403 风控限制，已启动 {sec} 秒自动保护冷却（不自动重试）。", 403);
+                var detailSuffix = string.IsNullOrWhiteSpace(serverMsg) ? string.Empty : $"（{serverMsg}）";
+                throw new DashenApiException($"网易大神返回 403 风控限制{detailSuffix}，已启动 {sec} 秒自动保护冷却（不自动重试）。", 403);
             }
             if (resp.StatusCode == HttpStatusCode.TooManyRequests)
             {
@@ -1105,9 +1137,16 @@ public sealed class DashenStatsClient : IDisposable
 
         if (TryGetInt(root, out var code, "code", "status") && code != 200 && code != 0)
         {
-            var msg = GetStr(root, "msg", "message", "errmsg") ?? $"接口错误码 {code}";
+            var msg = GetStr(root, "errMsg", "errmsg", "msg", "message") ?? $"接口错误码 {code}";
             if (code == 403)
             {
+                if (IsBusinessRestrictionMessage(msg))
+                {
+                    throw new DashenApiException(
+                        $"网易大神限制：{msg}（本人战绩与本地复盘不受影响）",
+                        403,
+                        isBusinessRestriction: true);
+                }
                 var sec = Math.Max(Blocked403CooldownSeconds, ParseRetryAfterSeconds(retryHeader));
                 lock (_guardLock)
                 {
@@ -3925,6 +3964,9 @@ public sealed class DashenStatsClient : IDisposable
             return resp;
 
         var seenTokens = new HashSet<string>(StringComparer.Ordinal);
+        var uncachedTargets = new List<(DashenMatchRankTargetDto Target, string Token, string PlayerRoleKey, string HeroRoleKey, bool IsOpen, string TargetRoleKey)>();
+
+        // 阶段 1：优先收齐全部命中本地缓存（含好友列表同步的段位）的玩家，避免被后续接口限制阻断。
         foreach (var target in req.Players.Take(12))
         {
             if (target == null || string.IsNullOrWhiteSpace(target.CustomerToken))
@@ -3962,6 +4004,12 @@ public sealed class DashenStatsClient : IDisposable
                 continue;
             }
 
+            uncachedTargets.Add((target, token, playerRoleKey, heroRoleKey, isOpen, targetRoleKey));
+        }
+
+        // 阶段 2：对未缓存玩家按需探测；遇到 401/403(含他人战绩业务限制)/429 立即中止其余探测。
+        foreach (var (target, token, playerRoleKey, heroRoleKey, isOpen, targetRoleKey) in uncachedTargets)
+        {
             var mergedRoles = new Dictionary<string, DashenRoleRankDto>(StringComparer.OrdinalIgnoreCase);
             var latestSeasonFound = string.Empty;
             var aborted = false;
@@ -5356,6 +5404,68 @@ public sealed class DashenStatsClient : IDisposable
         }
 
         return seen.ToList();
+    }
+
+    private static string TryExtractErrorMessage(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return string.Empty;
+            return (GetStr(doc.RootElement, "errMsg", "errmsg", "msg", "message") ?? string.Empty).Trim();
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    internal static bool IsBusinessRestrictionMessage(string? msg)
+    {
+        if (string.IsNullOrWhiteSpace(msg)) return false;
+        return msg.Contains("无法查看他人", StringComparison.Ordinal) ||
+               msg.Contains("他人战绩", StringComparison.Ordinal) ||
+               msg.Contains("游戏活跃不足", StringComparison.Ordinal) ||
+               msg.Contains("仅自己可见", StringComparison.Ordinal) ||
+               msg.Contains("隐私", StringComparison.Ordinal) ||
+               msg.Contains("未公开", StringComparison.Ordinal) ||
+               msg.Contains("无权查看", StringComparison.Ordinal) ||
+               msg.Contains("禁止查看", StringComparison.Ordinal);
+    }
+
+    private string TryResolveSelfTokenByBnetIdFromLocalCache(string roleId)
+    {
+        var targetId = roleId?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(targetId) || !Directory.Exists(_matchCacheDir)) return string.Empty;
+
+        foreach (var fi in new DirectoryInfo(_matchCacheDir).EnumerateFiles("v2_*.json").OrderByDescending(f => f.LastWriteTimeUtc).Take(30))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(fi.FullName));
+                using var extracted = ExtractMatchDetailRoot(doc.RootElement);
+                if (extracted == null || extracted.RootElement.ValueKind != JsonValueKind.Object) continue;
+                var obj = extracted.RootElement;
+                foreach (var listKey in new[] { "teammateList", "enemyList", "allies", "enemies", "players" })
+                {
+                    if (!TryGetArray(obj, out var arr, listKey)) continue;
+                    foreach (var row in arr.EnumerateArray())
+                    {
+                        if (row.ValueKind != JsonValueKind.Object) continue;
+                        var bid = (GetStr(row, "bnetId", "battleNetId", "bnet_id", "accountId", "uid") ?? string.Empty).Trim();
+                        var tok = (GetStr(row, "customerToken", "customer_token", "token", "userToken") ?? string.Empty).Trim();
+                        if (!string.IsNullOrEmpty(tok) && string.Equals(bid, targetId, StringComparison.OrdinalIgnoreCase))
+                            return tok;
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore corrupt local match cache files
+            }
+        }
+        return string.Empty;
     }
 
     private static string ResolveHeroIconUrl(string heroGuid, string heroName, string rawIconUrl)

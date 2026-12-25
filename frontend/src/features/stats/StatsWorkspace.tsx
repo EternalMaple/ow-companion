@@ -1110,10 +1110,19 @@ export function StatsWorkspace({
                 : `网易大神接口触发限流保护 (429)，冷却剩余 ${cooldownLeft} 秒，请稍后再试。`
               : error}
           </span>
-          {(cooldownLeft > 0 || authStatus?.blocked403) && (
+          {(cooldownLeft > 0 || authStatus?.blocked403) ? (
             <Button variant="outline" size="xs" onClick={handleResetCooldown} disabled={resettingCooldown}>
               解除冷却
             </Button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setError('')}
+              className="rounded p-0.5 text-rose-300/70 hover:bg-rose-500/20 hover:text-rose-100 cursor-pointer"
+              title="关闭提示"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
           )}
         </div>
       )}
