@@ -181,6 +181,7 @@ export function StatsWorkspace({
   const [mapFilter, setMapFilter] = useState('all');
   const [heroSearch, setHeroSearch] = useState('');
   const [onlyWithNote, setOnlyWithNote] = useState(false);
+  const [onlyWithPotg, setOnlyWithPotg] = useState(false);
 
   // Batch cache state
   const [batchCaching, setBatchCaching] = useState(false);
@@ -664,6 +665,18 @@ export function StatsWorkspace({
     return Array.from(s).sort();
   }, [overview?.matches]);
 
+  const linkedPotgByMatchId = useMemo(() => {
+    const map = new Map<string, VideoItem[]>();
+    if (isStandalonePopup || !overview?.matches?.length || videos.length === 0) return map;
+    for (const m of overview.matches) {
+      const linked = findLinkedPotgVideos(m, videos);
+      if (linked.length > 0) map.set(m.matchId, linked);
+    }
+    return map;
+  }, [isStandalonePopup, overview?.matches, videos]);
+
+  const linkedMatchCount = linkedPotgByMatchId.size;
+
   const filteredMatches = useMemo(() => {
     const q = heroSearch.trim().toLowerCase();
     return (overview?.matches || []).filter((m) => {
@@ -672,10 +685,11 @@ export function StatsWorkspace({
       if (roleFilter !== 'all' && normalizeRoleFilter(m.roleName) !== roleFilter) return false;
       if (mapFilter !== 'all' && m.mapName !== mapFilter) return false;
       if (onlyWithNote && !notesMap[m.matchId]) return false;
+      if (onlyWithPotg && (linkedPotgByMatchId.get(m.matchId)?.length || 0) === 0) return false;
       if (q && !(m.heroName || '').toLowerCase().includes(q) && !(m.mapName || '').toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [overview?.matches, resultFilter, roleFilter, mapFilter, onlyWithNote, heroSearch, notesMap]);
+  }, [overview?.matches, resultFilter, roleFilter, mapFilter, onlyWithNote, onlyWithPotg, linkedPotgByMatchId, heroSearch, notesMap]);
 
   const handleExportMatchesCsv = () => {
     downloadCsv(
@@ -1291,6 +1305,20 @@ export function StatsWorkspace({
                     />
                     仅看有笔记
                   </label>
+                  {!isStandalonePopup && (
+                    <label
+                      className="inline-flex items-center gap-1.5 text-xs text-zinc-300 cursor-pointer select-none px-1"
+                      title="仅显示与本地全场最佳视频成功连携的对局"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={onlyWithPotg}
+                        onChange={(e) => setOnlyWithPotg(e.target.checked)}
+                        className="accent-amber-500 rounded"
+                      />
+                      仅看有高光{linkedMatchCount > 0 ? ` (${linkedMatchCount})` : ''}
+                    </label>
+                  )}
                   <span className="text-[11px] text-zinc-500 tabular-nums">
                     显示 {filteredMatches.length} / 共 {overview?.matches?.length || 0} 局 · 第 {page} 页
                   </span>
@@ -1351,7 +1379,7 @@ export function StatsWorkspace({
                       const res = getMatchResultMeta(m.result, m.resultText);
                       const heroIcon = safeImageUrl(m.heroIcon);
                       const note = notesMap[m.matchId];
-                      const linkedVideos = isStandalonePopup ? [] : findLinkedPotgVideos(m, videos);
+                      const linkedVideos = isStandalonePopup ? [] : (linkedPotgByMatchId.get(m.matchId) || []);
 
                       return (
                         <div
@@ -1497,12 +1525,20 @@ export function StatsWorkspace({
                       )}
                       <span className="truncate">{overview?.title || '暂无称号'}</span>
                     </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-zinc-500 tabular-nums">
+                    <div
+                      className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-zinc-500 tabular-nums"
+                      title={overview?.honorUpdatedDate ? `信誉数据更新于 ${overview.honorUpdatedDate}` : undefined}
+                    >
                       {(overview?.endorsementLevel || overview?.level) && (
                         <span>赞赏 {overview?.endorsementLevel || overview?.level}</span>
                       )}
                       {overview && overview.honorReceived > 0 && <span>获赞 {overview.honorReceived}</span>}
                       {overview && overview.honorSent > 0 && <span>送赞 {overview.honorSent}</span>}
+                      {overview && (overview.honorReceived > 0 || overview.honorSent > 0 || overview.reportedCount > 0) && (
+                        <span className={overview.reportedCount > 0 ? 'text-rose-300/90' : ''}>
+                          举报 {overview.reportedCount}
+                        </span>
+                      )}
                       {overview?.gameTimeText && <span>{overview.gameTimeText}</span>}
                     </div>
                     {overview?.honorComment && (
@@ -1663,6 +1699,9 @@ export function StatsWorkspace({
                         { label: '场均死亡', val: formatNumber(activeSummary.aveDeath, 1), d: formatDelta(activeSummary.aveDeath, activeSummary.serverDeath, true), tip: activeSummary.serverDeath > 0 ? `国服均值 ${formatNumber(activeSummary.serverDeath, 1)}` : undefined },
                         { label: '场均助攻', val: formatNumber(activeSummary.aveAssist, 1), d: null, tip: undefined },
                         { label: '场均终结', val: formatNumber(activeSummary.aveFinalHit, 1), d: null, tip: undefined },
+                        ...(activeSummary.aveIndividualKill && activeSummary.aveIndividualKill > 0
+                          ? [{ label: '场均单杀', val: formatNumber(activeSummary.aveIndividualKill, 1), d: null, tip: undefined }]
+                          : []),
                         { label: '场均伤害', val: formatNumber(activeSummary.aveHeroDamage), d: formatDelta(activeSummary.aveHeroDamage, activeSummary.serverDamage), tip: activeSummary.serverDamage > 0 ? `国服均值 ${formatNumber(activeSummary.serverDamage)}` : undefined },
                         { label: '场均治疗', val: formatNumber(activeSummary.aveCure), d: formatDelta(activeSummary.aveCure, activeSummary.serverCure), tip: activeSummary.serverCure > 0 ? `国服均值 ${formatNumber(activeSummary.serverCure)}` : undefined },
                         { label: '场均抵挡', val: formatNumber(activeSummary.aveResistDamage), d: formatDelta(activeSummary.aveResistDamage, activeSummary.serverResistDamage), tip: activeSummary.serverResistDamage > 0 ? `国服均值 ${formatNumber(activeSummary.serverResistDamage)}` : undefined },
@@ -1691,6 +1730,60 @@ export function StatsWorkspace({
                   </div>
                 )}
               </Card>
+
+              {/* Recent Form Card (recentMatchCount) */}
+              {overview?.recentForm &&
+                (overview.recentForm.winRate > 0 ||
+                  overview.recentForm.aveKill > 0 ||
+                  overview.recentForm.aveDamage > 0) && (
+                <Card className="p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-zinc-200">近期状态</span>
+                    <div className="flex items-center gap-1.5">
+                      {overview.recentForm.roleName && (
+                        <Badge variant="outline">主打 {getRoleShortLabel(overview.recentForm.roleName)}</Badge>
+                      )}
+                      <span
+                        className={`text-xs font-bold tabular-nums ${
+                          overview.recentForm.winRate >= 50 ? 'text-emerald-400' : 'text-rose-400'
+                        }`}
+                      >
+                        {formatPct(overview.recentForm.winRate, 1)}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5 text-xs tabular-nums">
+                    <div className="rounded border border-zinc-800/75 bg-zinc-950/60 px-2 py-1.5">
+                      <div className="text-[10px] text-zinc-500">近期场均消灭</div>
+                      <div className="mt-0.5 font-semibold text-zinc-100">
+                        {formatNumber(overview.recentForm.aveKill, 1)}
+                      </div>
+                    </div>
+                    <div className="rounded border border-zinc-800/75 bg-zinc-950/60 px-2 py-1.5">
+                      <div className="text-[10px] text-zinc-500">近期场均伤害</div>
+                      <div className="mt-0.5 font-semibold text-zinc-100">
+                        {formatNumber(overview.recentForm.aveDamage)}
+                      </div>
+                    </div>
+                    {overview.recentForm.aveCure > 0 && (
+                      <div className="rounded border border-zinc-800/75 bg-zinc-950/60 px-2 py-1.5">
+                        <div className="text-[10px] text-zinc-500">近期场均治疗</div>
+                        <div className="mt-0.5 font-semibold text-zinc-100">
+                          {formatNumber(overview.recentForm.aveCure)}
+                        </div>
+                      </div>
+                    )}
+                    {overview.recentForm.aveResistDamage > 0 && (
+                      <div className="rounded border border-zinc-800/75 bg-zinc-950/60 px-2 py-1.5">
+                        <div className="text-[10px] text-zinc-500">近期场均抵挡</div>
+                        <div className="mt-0.5 font-semibold text-zinc-100">
+                          {formatNumber(overview.recentForm.aveResistDamage)}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </Card>
+              )}
 
               {/* Frequent Heroes Chips */}
               {overview?.frequentHeroes && overview.frequentHeroes.length > 0 && (

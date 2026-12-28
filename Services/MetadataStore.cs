@@ -404,6 +404,44 @@ public sealed class MetadataStore
         }
     }
 
+    public bool RenameMetadata(string oldVideoId, string newVideoId) =>
+        RenameMetadataBatch([(oldVideoId, newVideoId)]) > 0;
+
+    public int RenameMetadataBatch(IEnumerable<(string OldId, string NewId)> renames)
+    {
+        if (renames == null) return 0;
+        lock (_lock)
+        {
+            var updated = new Dictionary<string, VideoMetadata>(_metadata, _metadata.Comparer);
+            var migrated = 0;
+            foreach (var (rawOld, rawNew) in renames)
+            {
+                var oldId = rawOld?.Trim() ?? string.Empty;
+                var newId = rawNew?.Trim() ?? string.Empty;
+                if (string.IsNullOrEmpty(oldId) || string.IsNullOrEmpty(newId)) continue;
+                if (string.Equals(oldId, newId, StringComparison.Ordinal)) continue;
+                if (!updated.TryGetValue(oldId, out var existing)) continue;
+
+                if (!string.Equals(oldId, newId, StringComparison.OrdinalIgnoreCase) &&
+                    updated.TryGetValue(newId, out var targetExisting) &&
+                    !IsVideoMetadataEmpty(targetExisting))
+                {
+                    updated.Remove(oldId);
+                    migrated++;
+                    continue;
+                }
+
+                updated.Remove(oldId);
+                updated[newId] = CloneVideoMetadata(existing);
+                migrated++;
+            }
+            if (migrated == 0) return 0;
+            SaveJson(_metadataPath, updated);
+            _metadata = updated;
+            return migrated;
+        }
+    }
+
     public List<AccountControlMemo> GetControlMemos()
     {
         lock (_lock)

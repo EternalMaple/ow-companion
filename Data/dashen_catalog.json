@@ -756,6 +756,36 @@
         "dmon"
       ],
       "source_url": "https://d15f34w2p8l1cc.cloudfront.net/overwatch/9d32268bf455685710310a79f655f13848355d9de86cf19f7293dfc201e8cd8f.png"
+    },
+    "doctrine": {
+      "name_zh": "血律",
+      "role": "support",
+      "ids": [
+        "207165582859044208"
+      ],
+      "file": "heroes/doctrine.png",
+      "aliases": [
+        "Doctrine",
+        "doctrine",
+        "血律",
+        "教条"
+      ],
+      "source_url": "https://d15f34w2p8l1cc.cloudfront.net/overwatch/534fea21e25537daa24a40b68384f2cd0c4d22bac5f4cd58cbb8b4aa38b16f3e.png"
+    },
+    "hudson": {
+      "name_zh": "哈德逊",
+      "role": "damage",
+      "ids": [
+        "207165582859044223"
+      ],
+      "file": "heroes/hudson.png",
+      "aliases": [
+        "Hudson",
+        "hudson",
+        "哈德逊",
+        "哈德遜"
+      ],
+      "source_url": "https://d15f34w2p8l1cc.cloudfront.net/overwatch/bf56b3eab906ff49b6883796ccc1984b2cbcbb3c145615e8f49965d2753a0034.png"
     }
   },
   "maps": {
@@ -1372,6 +1402,26 @@
         "arena victoriae",
         "arena-victoriae",
         "维多利亚竞技场"
+      ],
+      "source_url": ""
+    },
+    "watchpoint-grimsvotn": {
+      "name_zh": "监测站：格里姆火山",
+      "mode": "escort",
+      "mode_zh": "运载目标",
+      "ids": [
+        "576460752303428538"
+      ],
+      "file": "maps/watchpoint-grimsvotn.jpg",
+      "aliases": [
+        "Watchpoint: Grímsvötn",
+        "Watchpoint: Grimsvotn",
+        "Grímsvötn",
+        "Grimsvotn",
+        "watchpoint-grimsvotn",
+        "格里姆火山",
+        "监测站：格里姆火山",
+        "观察点：格里姆火山"
       ],
       "source_url": ""
     }

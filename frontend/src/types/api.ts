@@ -233,6 +233,43 @@ export interface DuplicateScanResponse {
   groups: DuplicateVideoGroupDto[];
 }
 
+export interface BatchRenameItemDto {
+  id: string;
+  newName: string;
+}
+
+export interface BatchRenameRequest {
+  items: BatchRenameItemDto[];
+  preserveTimestamps: boolean;
+  allowSuffixOnConflict: boolean;
+}
+
+export interface BatchRenameResultItemDto {
+  oldId: string;
+  newId: string;
+  status: 'renamed' | 'skipped' | 'failed' | string;
+  error?: string;
+}
+
+export interface BatchRenameResponse {
+  ok: boolean;
+  renamed: number;
+  skipped: number;
+  failed: number;
+  results: BatchRenameResultItemDto[];
+}
+
+export interface SyncTimestampsRequest {
+  ids: string[];
+}
+
+export interface SyncTimestampsResponse {
+  ok: boolean;
+  updated: number;
+  skipped: number;
+  failed: number;
+}
+
 export interface MovieExportConfig {
   iniPath: string;
   iniExists: boolean;
@@ -321,6 +358,7 @@ export interface DashenSeasonSummaryDto {
   aveCure: number;
   aveResistDamage: number;
   aveFinalHit: number;
+  aveIndividualKill?: number;
   serverKill: number;
   serverDeath: number;
   serverDamage: number;
@@ -355,6 +393,7 @@ export interface DashenHeroStatDto {
   iconUrl: string;
   heroLevel: number;
   heroRankText: string;
+  heroRankScore?: number;
   games: number;
   wins: number;
   winRate: number;
@@ -430,6 +469,7 @@ export interface DashenPlayerOverview {
   honorSent: number;
   reportedCount: number;
   honorComment: string;
+  honorUpdatedDate?: string;
   season: string;
   rankFallbackSeason: string;
   gameMode: string;

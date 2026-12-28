@@ -26,6 +26,7 @@ import {
   Loader2,
   CheckCircle2,
   AlertTriangle,
+  Wand2,
 } from 'lucide-react';
 import { Dialog } from '@/components/ui/dialog';
 import { Button, Badge, Card, Input, Progress, Select } from '@/components/ui/primitives';
@@ -45,6 +46,7 @@ import { VideoPlayerModal } from './VideoPlayerModal';
 import { ExportModal } from './ExportModal';
 import { ConcatModal } from './ConcatModal';
 import { LibraryStatsModal } from './LibraryStatsModal';
+import { LibraryOrganizeModal } from './LibraryOrganizeModal';
 
 export interface PotgWorkspaceProps {
   statusData: StatusResponse | null;
@@ -276,6 +278,7 @@ export function PotgWorkspace({
   }>({ open: false, videos: [] });
   const [concatOpen, setConcatOpen] = useState(false);
   const [statsOpen, setStatsOpen] = useState(false);
+  const [organizeOpen, setOrganizeOpen] = useState(false);
 
   // Quick rename / tag dialogs
   const [renameTarget, setRenameTarget] = useState<VideoItem | null>(null);
@@ -595,12 +598,27 @@ export function PotgWorkspace({
       settings?.defaultOutroMode === 'full'
         ? settings.defaultOutroFullSec
         : settings?.defaultOutroKeepLogoSec ?? 2.2;
+    const vHero = (v.metadata?.hero || v.detectedHero || '').trim();
+    const vMap = (v.metadata?.map || v.detectedMap || '').trim();
+    const vAlias = (v.metadata?.alias || '').trim();
+    const vDate = (v.detectedDate || (v.capturedAt || v.lastModified || '').slice(0, 10)).trim();
+    const nameParts: string[] = [];
+    if (vHero) nameParts.push(vHero);
+    if (vMap) nameParts.push(vMap);
+    if (vAlias) nameParts.push(vAlias);
+    else if (vDate) nameParts.push(vDate);
+    if (overrides.vertical9x16) nameParts.push('竖屏');
+    else if (overrides.targetSizeMb && overrides.targetSizeMb <= 10) nameParts.push('10MB');
+    const quickOutputName =
+      nameParts.length > 0
+        ? nameParts.join('_')
+        : (v.fileName || '').replace(/\.[^.]+$/, '');
     const req: ExportRequest = {
       videoId: v.id,
       mode: 'target_size',
       outputToClipboard: true,
       outputDir: '',
-      outputName: '',
+      outputName: quickOutputName,
       overwrite: false,
       customResolution: '1080',
       customFps: '60',
@@ -925,6 +943,10 @@ export function PotgWorkspace({
               {density === 'compact' ? <LayoutGrid className="h-3 w-3" /> : <Grid3x3 className="h-3 w-3" />}
               {density === 'compact' ? '标准视图' : '紧凑视图'}
             </Button>
+            <Button size="xs" variant="outline" onClick={() => setOrganizeOpen(true)}>
+              <Wand2 className="h-3 w-3 text-amber-400" />
+              文件整理
+            </Button>
             <Button size="xs" variant="outline" onClick={() => setStatsOpen(true)}>
               <BarChart3 className="h-3 w-3" />
               库统计 & 去重
@@ -1002,6 +1024,15 @@ export function PotgWorkspace({
               </Button>
               <Button size="xs" variant="outline" disabled={visibleSelectedVideos.length === 0} onClick={() => handleBatchFavorite(false)}>
                 ☆ 取消收藏
+              </Button>
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={visibleSelectedVideos.length === 0}
+                onClick={() => setOrganizeOpen(true)}
+              >
+                <Wand2 className="h-3 w-3 text-amber-400" />
+                批量重命名
               </Button>
               <Button
                 size="xs"
@@ -1600,6 +1631,18 @@ export function PotgWorkspace({
         onFilterByHero={(h) => setHeroFilter(h)}
         onFilterByMap={(m) => setMapFilter(m)}
         onQuickExportVideo={(v) => setExportState({ open: true, videos: [v] })}
+      />
+
+      <LibraryOrganizeModal
+        open={organizeOpen}
+        onClose={() => setOrganizeOpen(false)}
+        videos={videos}
+        selectedIds={visibleSelectedVideos.map((v) => v.id)}
+        onCompleted={onRefresh}
+        onOpenDuplicates={() => {
+          setOrganizeOpen(false);
+          setStatsOpen(true);
+        }}
       />
     </div>
   );

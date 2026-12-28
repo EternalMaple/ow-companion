@@ -2027,6 +2027,7 @@ internal static class Program
             }
 
             CheckStatsV151Fixes(tempRoot);
+            CheckOrganizeAndNewCatalog(tempRoot);
 
             Console.WriteLine("SMOKE_TEST_PASSED");
             return 0;
@@ -2050,6 +2051,20 @@ internal static class Program
         {
           "code": 0,
           "data": {
+            "presetsSummaryData": {
+              "matchSum": 10,
+              "winSum": 6,
+              "winRate": "60.00",
+              "aveKill": 22,
+              "aveIndividualKill": 2.5
+            },
+            "gameAction": {
+              "getHonorsCnt": 34,
+              "sendHonorsCnt": 48,
+              "reportedCnt": 0,
+              "comment": "优秀",
+              "dt": "20261227"
+            },
             "presetsHeroUseSummaryList": [
               {
                 "heroGuid": "207165582859042819",
@@ -2057,6 +2072,7 @@ internal static class Program
                 "winSum": 6,
                 "winRate": "60.00",
                 "gameTime": 3600,
+                "heroRankInfo": { "rankName": "Gold", "rankSubTier": 2, "rankedLevel": 1882 },
                 "statAveCount": { "603482350067646495": 12.5, "603482350067647671": 6000 },
                 "statPerTenMinCount": { "603482350067646495": 20.8, "603482350067647671": 10000 }
               }
@@ -2068,9 +2084,22 @@ internal static class Program
         var ov = DashenStatsClient.ParsePlayerOverview("Test#1234", "tok_test", "sport", "25", null, countDoc.RootElement, null);
         if (ov.HeroStats.Count != 1 ||
             string.IsNullOrWhiteSpace(ov.HeroStats[0].IconUrl) ||
+            ov.HeroStats[0].HeroRankScore != 1882 ||
             Math.Abs(ov.HeroStats[0].AveKills - 12.5) > 0.01 ||
-            Math.Abs(ov.HeroStats[0].Per10Kills - 20.8) > 0.01)
-            throw new InvalidOperationException("Season hero icon fallback or Ave/Per10 parsing failed.");
+            Math.Abs(ov.HeroStats[0].Per10Kills - 20.8) > 0.01 ||
+            ov.Summary == null ||
+            Math.Abs(ov.Summary.AveIndividualKill - 2.5) > 0.01 ||
+            ov.HonorUpdatedDate != "2026-12-27")
+            throw new InvalidOperationException("Season hero icon/rankScore, AveIndividualKill or HonorUpdatedDate parsing failed.");
+
+        // 1b. 快速导出默认可读文件名（含英雄与日期，不再回退裸 OW_Highlight）
+        var fallbackName = FfmpegService.BuildFallbackExportName(
+            Path.Combine(tempRoot, "tracer_26-12-14_19-30-00.mp4"),
+            new ExportRequest { Vertical9x16 = true });
+        if (!fallbackName.Contains("猎空", StringComparison.Ordinal) ||
+            !fallbackName.Contains("2026-12-14", StringComparison.Ordinal) ||
+            !fallbackName.EndsWith("_竖屏", StringComparison.Ordinal))
+            throw new InvalidOperationException($"BuildFallbackExportName unexpected: {fallbackName}");
 
         // 2. 403 有界冷却（非 0 秒）与手动 ResetGuardCooldown
         var guardDir = Path.Combine(tempRoot, "v151-guard");
@@ -2536,6 +2565,147 @@ internal static class Program
             using (var gzip = new GZipStream(memory, CompressionMode.Compress, leaveOpen: true)) gzip.Write(bytes);
             return memory.ToArray();
         }
+    }
+
+    private static void CheckOrganizeAndNewCatalog(string tempRoot)
+    {
+        // 1. 新赛季英雄/地图映射（血律 Doctrine、哈德逊 Hudson、监测站：格里姆火山等）
+        if (DashenCatalog.ResolveHero("207165582859044208").HeroName != "血律" ||
+            !DashenCatalog.ResolveHeroIcon("207165582859044208", null).StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+            DashenCatalog.ResolveHero("207165582859044223").HeroName != "哈德逊" ||
+            !DashenCatalog.ResolveHeroIcon("207165582859044223", null).StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+            DashenCatalog.ResolveMap("576460752303428538").MapName != "监测站：格里姆火山")
+        {
+            throw new InvalidOperationException("New-season DashenCatalog hero/map entries verification failed.");
+        }
+
+        if (!HeroParser.HeroById.TryGetValue(0x0570, out var hDoctrine) || hDoctrine != "血律" ||
+            !HeroParser.HeroById.TryGetValue(0x057F, out var hHudson) || hHudson != "哈德逊" ||
+            !HeroParser.MapById.TryGetValue(3762, out var mRuna) || mRuna != "鲁纳塞彼" ||
+            !HeroParser.MapById.TryGetValue(4140, out var mNeon) || mNeon != "霓虹枢纽" ||
+            !HeroParser.MapById.TryGetValue(5050, out var mGrim) || mGrim != "监测站：格里姆火山")
+        {
+            throw new InvalidOperationException("HeroParser new-season HeroById/MapById verification failed.");
+        }
+
+        // 2. 合成含 WM/EncodingSettings 的测试 MP4，验证解析 + 批量重命名保时间戳/迁标注/防冲突 + 显式同步修改时间
+        var orgDataDir = Path.Combine(tempRoot, "organize-data");
+        var orgVideoDir = Path.Combine(tempRoot, "organize-videos");
+        Directory.CreateDirectory(orgVideoDir);
+
+        const uint targetUnixSec = 1_796_994_333u; // 2026-12-11
+        var payload = new byte[0x30];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(payload.AsSpan(0x00, 2), 5050);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(payload.AsSpan(0x08, 2), 0x0570);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(0x18, 4), targetUnixSec);
+        payload[0x28] = 0x02; // 全场最佳
+        var xtraText = $"ABCD.1:{Convert.ToBase64String(payload)}:SIG";
+        var utf16 = Encoding.Unicode.GetBytes(xtraText + "\0");
+        var marker = Encoding.ASCII.GetBytes("WM/EncodingSettings");
+        using var synthStream = new MemoryStream();
+        synthStream.Write(new byte[64]);
+        synthStream.Write(marker);
+        Span<byte> hdr = stackalloc byte[10];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(hdr[..4], 1);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(hdr.Slice(4, 4), utf16.Length + 6);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16BigEndian(hdr.Slice(8, 2), 8);
+        synthStream.Write(hdr);
+        synthStream.Write(utf16);
+        var synthMp4Bytes = synthStream.ToArray();
+
+        var fileA = Path.Combine(orgVideoDir, "doctrine_26-12-28_13-20-11.mp4");
+        var fileB = Path.Combine(orgVideoDir, "existing_target.mp4");
+        var fileC = Path.Combine(orgVideoDir, "conflict_src.mp4");
+        File.WriteAllBytes(fileA, synthMp4Bytes);
+        File.WriteAllBytes(fileB, [1, 2, 3, 4]);
+        File.WriteAllBytes(fileC, [5, 6, 7, 8]);
+
+        var origMtimeUtc = new DateTime(2026, 12, 28, 5, 20, 11, DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(fileA, origMtimeUtc);
+
+        var parsed = OverwatchMp4MetadataParser.TryParse(fileA);
+        if (parsed == null || parsed.Hero != "血律" || parsed.Map != "监测站：格里姆火山" ||
+            parsed.HighlightType != "全场最佳" || parsed.CapturedLocalTime == null ||
+            Math.Abs((parsed.CapturedLocalTime.Value.ToUniversalTime() - DateTimeOffset.FromUnixTimeSeconds(targetUnixSec).UtcDateTime).TotalSeconds) > 1.0)
+        {
+            throw new InvalidOperationException($"Synthetic MP4 parse mismatch: {parsed}");
+        }
+
+        var orgStore = new MetadataStore(orgDataDir);
+        orgStore.SaveSettings(new AppSettings { CustomVideoDir = orgVideoDir });
+        orgStore.SaveMetadata("doctrine_26-12-28_13-20-11.mp4", new VideoMetadata
+        {
+            Alias = "血律高光",
+            Favorite = true,
+            Tags = ["五杀"]
+        });
+
+        var oldThumbPath = FfmpegService.GetThumbCachePath(orgStore.ThumbCacheDir, fileA, synthMp4Bytes.Length, File.GetLastWriteTimeUtc(fileA));
+        Directory.CreateDirectory(orgStore.ThumbCacheDir);
+        File.WriteAllBytes(oldThumbPath, [0xFF, 0xD8, 0xFF, 0xD9]);
+
+        using var orgServer = new LocalApiServer(
+            new OverwatchConfigService(),
+            orgStore,
+            new FfmpegService(),
+            _ => null,
+            _ => null,
+            _ => { });
+        orgServer.Start();
+        using var orgHttp = new HttpClient { BaseAddress = new Uri(orgServer.BaseUrl) };
+
+        var renameResp = orgHttp.PostAsJsonAsync("/api/videos/batch-rename", new BatchRenameRequest
+        {
+            PreserveTimestamps = true,
+            AllowSuffixOnConflict = true,
+            Items =
+            [
+                new BatchRenameItemDto { Id = "doctrine_26-12-28_13-20-11.mp4", NewName = "血律_监测站：格里姆火山_26-12-11_21-05-33.mp4" },
+                new BatchRenameItemDto { Id = "conflict_src.mp4", NewName = "existing_target.mp4" }
+            ]
+        }).GetAwaiter().GetResult();
+        renameResp.EnsureSuccessStatusCode();
+        var renameResult = renameResp.Content.ReadFromJsonAsync<BatchRenameResponse>().GetAwaiter().GetResult()!;
+        if (!renameResult.Ok || renameResult.Renamed != 2 || renameResult.Failed != 0)
+            throw new InvalidOperationException($"Batch rename unexpected result: renamed={renameResult.Renamed}, failed={renameResult.Failed}");
+
+        var renamedAPath = Path.Combine(orgVideoDir, "血律_监测站：格里姆火山_26-12-11_21-05-33.mp4");
+        var renamedCPath = Path.Combine(orgVideoDir, "existing_target_2.mp4");
+        if (!File.Exists(renamedAPath) || File.Exists(fileA) || !File.Exists(renamedCPath) || !File.ReadAllBytes(fileB).SequenceEqual(new byte[] { 1, 2, 3, 4 }))
+            throw new InvalidOperationException("Batch rename file state or conflict suffix check failed.");
+
+        var afterRenameMtimeUtc = File.GetLastWriteTimeUtc(renamedAPath);
+        if (Math.Abs((afterRenameMtimeUtc - origMtimeUtc).TotalSeconds) > 1.0)
+            throw new InvalidOperationException($"Batch rename must preserve LastWriteTimeUtc: expected {origMtimeUtc:O}, got {afterRenameMtimeUtc:O}");
+
+        var migratedMeta = orgStore.GetMetadata("血律_监测站：格里姆火山_26-12-11_21-05-33.mp4");
+        var oldMetaAfter = orgStore.GetMetadata("doctrine_26-12-28_13-20-11.mp4");
+        if (migratedMeta.Alias != "血律高光" || !migratedMeta.Favorite || !migratedMeta.Tags.Contains("五杀") ||
+            !string.IsNullOrEmpty(oldMetaAfter.Alias))
+            throw new InvalidOperationException("Batch rename did not migrate MetadataStore entry properly.");
+
+        var migratedThumbPath = FfmpegService.GetThumbCachePath(orgStore.ThumbCacheDir, renamedAPath, synthMp4Bytes.Length, afterRenameMtimeUtc);
+        if (!File.Exists(migratedThumbPath))
+            throw new InvalidOperationException("Batch rename did not migrate thumbnail cache file.");
+
+        // 显式同步修改时间接口：应将 LastWriteTimeUtc 更新为 MP4 内嵌发生时间并迁移缩略图
+        var syncResp = orgHttp.PostAsJsonAsync("/api/videos/sync-timestamps", new SyncTimestampsRequest
+        {
+            Ids = ["血律_监测站：格里姆火山_26-12-11_21-05-33.mp4", "existing_target.mp4"]
+        }).GetAwaiter().GetResult();
+        syncResp.EnsureSuccessStatusCode();
+        var syncResult = syncResp.Content.ReadFromJsonAsync<SyncTimestampsResponse>().GetAwaiter().GetResult()!;
+        if (!syncResult.Ok || syncResult.Updated != 1 || syncResult.Skipped != 1)
+            throw new InvalidOperationException($"Sync timestamps unexpected result: updated={syncResult.Updated}, skipped={syncResult.Skipped}, failed={syncResult.Failed}");
+
+        var syncedMtimeUtc = File.GetLastWriteTimeUtc(renamedAPath);
+        var expectedCapturedUtc = DateTimeOffset.FromUnixTimeSeconds(targetUnixSec).UtcDateTime;
+        if (Math.Abs((syncedMtimeUtc - expectedCapturedUtc).TotalSeconds) > 1.0)
+            throw new InvalidOperationException($"Sync timestamps mtime mismatch: expected {expectedCapturedUtc:O}, got {syncedMtimeUtc:O}");
+
+        var syncedThumbPath = FfmpegService.GetThumbCachePath(orgStore.ThumbCacheDir, renamedAPath, synthMp4Bytes.Length, syncedMtimeUtc);
+        if (!File.Exists(syncedThumbPath))
+            throw new InvalidOperationException("Sync timestamps did not migrate thumbnail cache file.");
     }
 
     private sealed class MockFfmpegHttpHandler(Func<string, HttpResponseMessage> respond) : HttpMessageHandler

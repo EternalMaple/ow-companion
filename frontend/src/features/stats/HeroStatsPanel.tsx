@@ -129,7 +129,11 @@ export function HeroStatsPanel({ heroStats }: { heroStats: DashenHeroStatDto[] }
                     </Badge>
                   )}
                 </div>
-                {h.heroRankText && <div className="text-[10px] text-amber-300/90 truncate">{h.heroRankText}</div>}
+                {(h.heroRankText || (h.heroRankScore && h.heroRankScore > 0)) && (
+                  <div className="text-[10px] text-amber-300/90 truncate tabular-nums">
+                    {[h.heroRankText, h.heroRankScore && h.heroRankScore > 0 ? `${h.heroRankScore}分` : ''].filter(Boolean).join(' · ')}
+                  </div>
+                )}
               </div>
             </div>
           );
@@ -252,10 +256,12 @@ export function HeroStatsPanel({ heroStats }: { heroStats: DashenHeroStatDto[] }
     const digits = metricMode === 'total' ? 0 : 1;
     downloadCsv(
       `ow_season_heroes_${modeLabel}.csv`,
-      ['英雄', '等级', '职责', '队列', '场次', '胜场', '时长(秒)', '胜率', `${modeLabel}消灭`, `${modeLabel}助攻`, `${modeLabel}死亡`, `${modeLabel}终结`, `${modeLabel}伤害`, `${modeLabel}治疗`, `${modeLabel}抵挡`, '命中率', '暴击率'],
+      ['英雄', '等级', '英雄段位', '英雄评分', '职责', '队列', '场次', '胜场', '时长(秒)', '胜率', `${modeLabel}消灭`, `${modeLabel}助攻`, `${modeLabel}死亡`, `${modeLabel}终结`, `${modeLabel}伤害`, `${modeLabel}治疗`, `${modeLabel}抵挡`, '命中率', '暴击率'],
       sortedRows.map((h) => [
         h.heroName,
         h.heroLevel || '',
+        h.heroRankText || '',
+        h.heroRankScore && h.heroRankScore > 0 ? h.heroRankScore : '',
         getRoleShortLabel(h.roleName),
         normalizeQueueKey(h.queueType) === 'open' ? '6v6 开放职责' : '预设职责',
         h.games,

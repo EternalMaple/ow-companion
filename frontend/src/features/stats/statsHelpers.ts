@@ -228,9 +228,10 @@ export function normalizeUnixMs(ts?: number | null): number {
 }
 
 /**
- * Matches ALL local POTG videos corresponding to a match summary, sorted closest in time.
- * - With hero/map metadata: checks [beginTs - 5min, beginTs + durationSec + 15min] and verifies hero or map.
- * - Without hero/map metadata: falls back to tighter [beginTs, beginTs + durationSec + 5min] window.
+ * Matches ALL local POTG videos corresponding to a match summary, sorted by confidence & proximity.
+ * - Native Overwatch MP4 (`metadataSource === 'mp4'`) embeds the exact highlight Unix timestamp
+ *   in WM/EncodingSettings (0x18), independent of when the player exported/saved the file.
+ * - When both match & video provide a map name, requires the map to match to prevent cross-map false links.
  */
 export function findLinkedPotgVideos(
   match: { beginTs: number; durationSec?: number; heroName?: string; mapName?: string },
@@ -241,6 +242,8 @@ export function findLinkedPotgVideos(
   if (startMs <= 0) return [];
   const endMs = startMs + Math.max(Number(match.durationSec) || 600, 180) * 1000;
 
+  const mp4Start = startMs - 2 * 60 * 1000;
+  const mp4End = endMs + 4 * 60 * 1000;
   const metaStart = startMs - 5 * 60 * 1000;
   const metaEnd = endMs + 15 * 60 * 1000;
   const tightStart = startMs;
@@ -257,20 +260,30 @@ export function findLinkedPotgVideos(
     const vMs = Date.parse(rawTime);
     if (!Number.isFinite(vMs)) continue;
 
+    const isNativeMp4 = v.metadataSource === 'mp4';
     const vHero = getVideoHero(v).toLowerCase();
     const vMap = getVideoMap(v).toLowerCase();
     const hasMeta = !!(vHero || vMap);
 
+    const winStart = isNativeMp4 ? mp4Start : hasMeta ? metaStart : tightStart;
+    const winEnd = isNativeMp4 ? mp4End : hasMeta ? metaEnd : tightEnd;
+    if (vMs < winStart || vMs > winEnd) continue;
+
+    const heroHit = !!matchHero && !!vHero && (vHero === matchHero || vHero.includes(matchHero) || matchHero.includes(vHero));
+    const mapHit = !!matchMap && !!vMap && (vMap === matchMap || vMap.includes(matchMap) || matchMap.includes(vMap));
+
+    // 若对局与视频都有明确地图，地图必须吻合（防止连打同英雄不同地图时误关联）
+    if (matchMap && vMap && !mapHit) continue;
+
     if (hasMeta) {
-      if (vMs < metaStart || vMs > metaEnd) continue;
-      const heroHit = !!matchHero && !!vHero && (vHero === matchHero || vHero.includes(matchHero) || matchHero.includes(vHero));
-      const mapHit = !!matchMap && !!vMap && (vMap === matchMap || vMap.includes(matchMap) || matchMap.includes(vMap));
       if (!heroHit && !mapHit) continue;
-      const dist = Math.min(Math.abs(vMs - startMs), Math.abs(vMs - endMs));
-      const rank = (heroHit && mapHit ? 3 : 2);
+      const inMatchInterval = vMs >= startMs - 30_000 && vMs <= endMs + 90_000;
+      const dist = inMatchInterval ? 0 : Math.min(Math.abs(vMs - startMs), Math.abs(vMs - endMs));
+      const rank =
+        (heroHit && mapHit ? 4 : mapHit ? 3 : 2) +
+        (isNativeMp4 && inMatchInterval ? 1 : 0);
       matches.push({ video: v, dist, rank });
     } else {
-      if (vMs < tightStart || vMs > tightEnd) continue;
       const dist = Math.min(Math.abs(vMs - startMs), Math.abs(vMs - endMs));
       matches.push({ video: v, dist, rank: 1 });
     }

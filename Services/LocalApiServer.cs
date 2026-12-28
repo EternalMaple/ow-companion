@@ -561,6 +561,273 @@ public sealed class LocalApiServer : IDisposable
                 await WriteJsonAsync(res, 200, new { ok = true, updated, missing = ids.Count - available.Count }, ct);
                 break;
             }
+            case ("POST", "/api/videos/batch-rename"):
+            {
+                var body = await ReadJsonAsync<BatchRenameRequest>(req, ct);
+                if (body?.Items is not { Count: > 0 })
+                {
+                    await WriteJsonAsync(res, 400, new { error = "请至少提供一个待重命名的视频项" }, ct);
+                    return;
+                }
+                if (body.Items.Count > 500)
+                {
+                    await WriteJsonAsync(res, 400, new { error = "单次批量重命名最多支持 500 个文件" }, ct);
+                    return;
+                }
+                var directory = _owConfig.GetActiveVideoPath(_store.GetSettings());
+                if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+                {
+                    await WriteJsonAsync(res, 400, new { error = "当前视频目录不存在" }, ct);
+                    return;
+                }
+
+                var response = new BatchRenameResponse();
+                var renamedPairs = new List<(string OldId, string NewId)>();
+                var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                foreach (var item in body.Items)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var rawId = item?.Id?.Trim() ?? string.Empty;
+                    if (string.IsNullOrEmpty(rawId) || !seenIds.Add(rawId))
+                    {
+                        response.Skipped++;
+                        response.Results.Add(new BatchRenameResultItemDto
+                        {
+                            OldId = rawId,
+                            NewId = rawId,
+                            Status = "skipped",
+                            Error = "重复或无效的视频 ID"
+                        });
+                        continue;
+                    }
+
+                    var oldPath = ResolveVideoPath(directory, rawId);
+                    if (oldPath == null || !File.Exists(oldPath))
+                    {
+                        response.Failed++;
+                        response.Results.Add(new BatchRenameResultItemDto
+                        {
+                            OldId = rawId,
+                            NewId = rawId,
+                            Status = "failed",
+                            Error = "找不到源视频文件"
+                        });
+                        continue;
+                    }
+
+                    var oldFileName = Path.GetFileName(oldPath);
+                    var origExt = Path.GetExtension(oldFileName);
+                    var sanitizedName = SanitizeBatchRenameTarget(item?.NewName, origExt);
+                    if (string.IsNullOrEmpty(sanitizedName))
+                    {
+                        response.Failed++;
+                        response.Results.Add(new BatchRenameResultItemDto
+                        {
+                            OldId = oldFileName,
+                            NewId = oldFileName,
+                            Status = "failed",
+                            Error = "目标文件名无效"
+                        });
+                        continue;
+                    }
+
+                    if (string.Equals(oldFileName, sanitizedName, StringComparison.Ordinal))
+                    {
+                        response.Skipped++;
+                        response.Results.Add(new BatchRenameResultItemDto
+                        {
+                            OldId = oldFileName,
+                            NewId = oldFileName,
+                            Status = "skipped"
+                        });
+                        continue;
+                    }
+
+                    try
+                    {
+                        var origInfo = new FileInfo(oldPath);
+                        var origLength = origInfo.Length;
+                        var origCreationUtc = File.GetCreationTimeUtc(oldPath);
+                        var origWriteUtc = File.GetLastWriteTimeUtc(oldPath);
+                        var finalName = sanitizedName;
+                        var newPath = Path.Combine(directory, finalName);
+
+                        if (string.Equals(oldFileName, sanitizedName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            // Windows 文件系统不区分大小写，仅修改大小写时需两步重命名。
+                            var tempPath = Path.Combine(directory, $".owtmp_{Guid.NewGuid():N}{origExt}");
+                            File.Move(oldPath, tempPath);
+                            try
+                            {
+                                File.Move(tempPath, newPath);
+                            }
+                            catch
+                            {
+                                if (File.Exists(tempPath) && !File.Exists(oldPath))
+                                {
+                                    try { File.Move(tempPath, oldPath); } catch { }
+                                }
+                                throw;
+                            }
+                        }
+                        else
+                        {
+                            if (File.Exists(newPath))
+                            {
+                                if (!body.AllowSuffixOnConflict)
+                                {
+                                    response.Failed++;
+                                    response.Results.Add(new BatchRenameResultItemDto
+                                    {
+                                        OldId = oldFileName,
+                                        NewId = finalName,
+                                        Status = "failed",
+                                        Error = "目标文件名已存在"
+                                    });
+                                    continue;
+                                }
+
+                                var stem = Path.GetFileNameWithoutExtension(sanitizedName);
+                                string? uniqueName = null;
+                                for (var seq = 2; seq <= 999; seq++)
+                                {
+                                    var candidate = $"{stem}_{seq}{origExt}";
+                                    if (!File.Exists(Path.Combine(directory, candidate)))
+                                    {
+                                        uniqueName = candidate;
+                                        break;
+                                    }
+                                }
+                                if (uniqueName == null)
+                                {
+                                    response.Failed++;
+                                    response.Results.Add(new BatchRenameResultItemDto
+                                    {
+                                        OldId = oldFileName,
+                                        NewId = finalName,
+                                        Status = "failed",
+                                        Error = "同名文件过多，无法分配新编号"
+                                    });
+                                    continue;
+                                }
+                                finalName = uniqueName;
+                                newPath = Path.Combine(directory, finalName);
+                            }
+
+                            File.Move(oldPath, newPath);
+                        }
+
+                        if (body.PreserveTimestamps)
+                        {
+                            try
+                            {
+                                File.SetCreationTimeUtc(newPath, origCreationUtc);
+                                File.SetLastWriteTimeUtc(newPath, origWriteUtc);
+                            }
+                            catch
+                            {
+                                // 忽略只读属性或文件系统限制导致的还原失败
+                            }
+                        }
+
+                        var newWriteUtc = body.PreserveTimestamps ? origWriteUtc : File.GetLastWriteTimeUtc(newPath);
+                        MigrateThumbCache(oldPath, origLength, origWriteUtc, newPath, origLength, newWriteUtc);
+
+                        renamedPairs.Add((oldFileName, finalName));
+                        response.Renamed++;
+                        response.Results.Add(new BatchRenameResultItemDto
+                        {
+                            OldId = oldFileName,
+                            NewId = finalName,
+                            Status = "renamed"
+                        });
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        response.Failed++;
+                        response.Results.Add(new BatchRenameResultItemDto
+                        {
+                            OldId = oldFileName,
+                            NewId = oldFileName,
+                            Status = "failed",
+                            Error = ex.Message
+                        });
+                    }
+                }
+
+                if (renamedPairs.Count > 0)
+                    _store.RenameMetadataBatch(renamedPairs);
+
+                response.Ok = response.Failed == 0;
+                await WriteJsonAsync(res, 200, response, ct);
+                break;
+            }
+            case ("POST", "/api/videos/sync-timestamps"):
+            {
+                var body = await ReadJsonAsync<SyncTimestampsRequest>(req, ct);
+                if (body?.Ids is not { Count: > 0 })
+                {
+                    await WriteJsonAsync(res, 400, new { error = "请至少选择一个待同步时间的视频" }, ct);
+                    return;
+                }
+                if (body.Ids.Count > 500)
+                {
+                    await WriteJsonAsync(res, 400, new { error = "单次最多同步 500 个视频的时间戳" }, ct);
+                    return;
+                }
+                var directory = _owConfig.GetActiveVideoPath(_store.GetSettings());
+                if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+                {
+                    await WriteJsonAsync(res, 400, new { error = "当前视频目录不存在" }, ct);
+                    return;
+                }
+
+                var response = new SyncTimestampsResponse();
+                foreach (var id in body.Ids.Distinct(StringComparer.OrdinalIgnoreCase))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var fullPath = ResolveVideoPath(directory, id);
+                    if (fullPath == null || !File.Exists(fullPath))
+                    {
+                        response.Failed++;
+                        continue;
+                    }
+
+                    try
+                    {
+                        var mp4Info = OverwatchMp4MetadataParser.TryParse(fullPath);
+                        if (mp4Info?.CapturedLocalTime is not DateTime capturedLocal)
+                        {
+                            response.Skipped++;
+                            continue;
+                        }
+
+                        var targetUtc = capturedLocal.ToUniversalTime();
+                        var fi = new FileInfo(fullPath);
+                        var oldWriteUtc = fi.LastWriteTimeUtc;
+                        var oldLen = fi.Length;
+                        if (Math.Abs((oldWriteUtc - targetUtc).TotalSeconds) < 2.0)
+                        {
+                            response.Skipped++;
+                            continue;
+                        }
+
+                        File.SetLastWriteTimeUtc(fullPath, targetUtc);
+                        var newWriteUtc = File.GetLastWriteTimeUtc(fullPath);
+                        MigrateThumbCache(fullPath, oldLen, oldWriteUtc, fullPath, oldLen, newWriteUtc);
+                        response.Updated++;
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        response.Failed++;
+                    }
+                }
+
+                response.Ok = response.Failed == 0;
+                await WriteJsonAsync(res, 200, response, ct);
+                break;
+            }
             case ("POST", "/api/videos/thumb-frame"):
             {
                 var body = await ReadJsonAsync<ThumbFrameRequest>(req, ct);
@@ -1522,6 +1789,67 @@ public sealed class LocalApiServer : IDisposable
             return null;
 
         return Path.Combine(activePath, videoId);
+    }
+
+    private static readonly HashSet<string> WindowsReservedFileStems = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+    };
+
+    private static string? SanitizeBatchRenameTarget(string? rawName, string originalExt)
+    {
+        var text = rawName?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(text)) return null;
+        if (text.Contains('/') || text.Contains('\\')) return null;
+
+        if (text.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase) ||
+            text.EndsWith(".webm", StringComparison.OrdinalIgnoreCase))
+        {
+            text = text[..^Path.GetExtension(text).Length];
+        }
+
+        var invalid = Path.GetInvalidFileNameChars();
+        var sb = new StringBuilder(text.Length);
+        foreach (var ch in text)
+        {
+            if (Array.IndexOf(invalid, ch) >= 0 || char.IsControl(ch))
+                sb.Append('_');
+            else
+                sb.Append(ch);
+        }
+
+        var stem = Regex.Replace(sb.ToString().Trim(), @"\s+", " ").TrimEnd('.', ' ');
+        if (string.IsNullOrEmpty(stem) || stem is "." or "..") return null;
+        if (WindowsReservedFileStems.Contains(stem)) stem += "_ow";
+        if (stem.Length > 140) stem = stem[..140].TrimEnd('.', ' ');
+        if (string.IsNullOrEmpty(stem)) return null;
+
+        return stem + originalExt;
+    }
+
+    private void MigrateThumbCache(
+        string oldPath,
+        long oldLength,
+        DateTime oldWriteUtc,
+        string newPath,
+        long newLength,
+        DateTime newWriteUtc)
+    {
+        try
+        {
+            var oldThumb = FfmpegService.GetThumbCachePath(_store.ThumbCacheDir, oldPath, oldLength, oldWriteUtc);
+            var newThumb = FfmpegService.GetThumbCachePath(_store.ThumbCacheDir, newPath, newLength, newWriteUtc);
+            if (!File.Exists(oldThumb) || string.Equals(oldThumb, newThumb, StringComparison.OrdinalIgnoreCase))
+                return;
+            Directory.CreateDirectory(_store.ThumbCacheDir);
+            File.Move(oldThumb, newThumb, overwrite: true);
+        }
+        catch
+        {
+            // 缩略图迁移失败不影响主文件操作，下次访问时会自动重建
+        }
     }
 
     private static void SendToRecycleBin(string filePath)

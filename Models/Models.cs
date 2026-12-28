@@ -268,6 +268,49 @@ public sealed class BatchMetaRequest
     public string? Map { get; set; }
 }
 
+public sealed class BatchRenameItemDto
+{
+    public string Id { get; set; } = string.Empty;
+    public string NewName { get; set; } = string.Empty;
+}
+
+public sealed class BatchRenameRequest
+{
+    public List<BatchRenameItemDto> Items { get; set; } = new();
+    public bool PreserveTimestamps { get; set; } = true;
+    public bool AllowSuffixOnConflict { get; set; } = true;
+}
+
+public sealed class BatchRenameResultItemDto
+{
+    public string OldId { get; set; } = string.Empty;
+    public string NewId { get; set; } = string.Empty;
+    public string Status { get; set; } = string.Empty; // renamed | skipped | failed
+    public string Error { get; set; } = string.Empty;
+}
+
+public sealed class BatchRenameResponse
+{
+    public bool Ok { get; set; }
+    public int Renamed { get; set; }
+    public int Skipped { get; set; }
+    public int Failed { get; set; }
+    public List<BatchRenameResultItemDto> Results { get; set; } = new();
+}
+
+public sealed class SyncTimestampsRequest
+{
+    public List<string> Ids { get; set; } = new();
+}
+
+public sealed class SyncTimestampsResponse
+{
+    public bool Ok { get; set; }
+    public int Updated { get; set; }
+    public int Skipped { get; set; }
+    public int Failed { get; set; }
+}
+
 public sealed class DuplicateVideoItemDto
 {
     public string Id { get; set; } = string.Empty;
@@ -538,6 +581,7 @@ public sealed class DashenSeasonSummaryDto
     public double AveCure { get; set; }
     public double AveResistDamage { get; set; }
     public double AveFinalHit { get; set; }
+    public double AveIndividualKill { get; set; }
     public double ServerKill { get; set; }
     public double ServerDeath { get; set; }
     public double ServerDamage { get; set; }
@@ -608,6 +652,7 @@ public sealed class DashenHeroStatDto
     public string IconUrl { get; set; } = string.Empty;
     public int HeroLevel { get; set; }
     public string HeroRankText { get; set; } = string.Empty;
+    public int HeroRankScore { get; set; }
     public int Games { get; set; }
     public int Wins { get; set; }
     public double WinRate { get; set; }
@@ -685,6 +730,7 @@ public sealed class DashenPlayerOverview
     public int HonorSent { get; set; }
     public int ReportedCount { get; set; }
     public string HonorComment { get; set; } = string.Empty;
+    public string HonorUpdatedDate { get; set; } = string.Empty;
     public string Season { get; set; } = string.Empty;
     public string RankFallbackSeason { get; set; } = string.Empty;
     public string GameMode { get; set; } = "sport";

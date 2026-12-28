@@ -1625,7 +1625,8 @@ public sealed class DashenStatsClient : IDisposable
             AveHeroDamage = Math.Round(GetDouble(summaryEl, "aveHeroDamage", "aveDamage", "damage"), 1),
             AveCure = Math.Round(GetDouble(summaryEl, "aveCure", "aveHealing", "cure"), 1),
             AveResistDamage = Math.Round(GetDouble(summaryEl, "aveResistDamage", "resistDamage"), 1),
-            AveFinalHit = Math.Round(GetDouble(summaryEl, "aveFinalHit", "finalHit"), 2)
+            AveFinalHit = Math.Round(GetDouble(summaryEl, "aveFinalHit", "finalHit"), 2),
+            AveIndividualKill = Math.Round(GetDouble(summaryEl, "aveIndividualKill", "individualKill"), 2)
         };
 
         if (TryGetProp(summaryEl, "serverMapCountData", out var srv) && srv.ValueKind == JsonValueKind.Object)
@@ -1727,6 +1728,10 @@ public sealed class DashenStatsClient : IDisposable
             overview.HonorSent = GetInt(ga, "sendHonorsCnt", "honorSent");
             overview.ReportedCount = GetInt(ga, "reportedCnt", "reportedCount");
             overview.HonorComment = (GetStr(ga, "comment", "honorComment") ?? string.Empty).Trim();
+            var rawDt = (GetStr(ga, "dt", "updateDate", "date") ?? string.Empty).Trim();
+            overview.HonorUpdatedDate = rawDt.Length == 8 && rawDt.All(char.IsDigit)
+                ? $"{rawDt[..4]}-{rawDt[4..6]}-{rawDt[6..8]}"
+                : rawDt;
 
             foreach (var prop in ga.EnumerateObject())
             {
@@ -1842,6 +1847,11 @@ public sealed class DashenStatsClient : IDisposable
         var playTimeSec = GetInt(item, "gameTime", "playTimeSec", "playTime", "duration", "useTime", "timePlayed");
         var heroLevel = GetInt(item, "heroLevel", "level", "progressionLevel");
         var (heroRankText, _) = ExtractFormattedRank(item, string.Empty, "heroRankInfo", "rankInfo", "heroRankText");
+        var heroRankScore = 0;
+        if (TryGetProp(item, "heroRankInfo", out var hri) && hri.ValueKind == JsonValueKind.Object)
+            heroRankScore = GetInt(hri, "rankedLevel", "rankScore", "score");
+        else if (TryGetProp(item, "rankInfo", out var ri2) && ri2.ValueKind == JsonValueKind.Object)
+            heroRankScore = GetInt(ri2, "rankedLevel", "rankScore", "score");
 
         var kills = GetInt(item, "kills", "kill", "eliminations", "elim", "k");
         var assists = GetInt(item, "assists", "assist", "a");
@@ -1954,6 +1964,7 @@ public sealed class DashenStatsClient : IDisposable
             IconUrl = resolvedIconUrl,
             HeroLevel = heroLevel,
             HeroRankText = heroRankText,
+            HeroRankScore = heroRankScore,
             Games = games,
             Wins = wins,
             WinRate = rate,
@@ -3710,6 +3721,7 @@ public sealed class DashenStatsClient : IDisposable
         HonorSent = src.HonorSent,
         ReportedCount = src.ReportedCount,
         HonorComment = src.HonorComment,
+        HonorUpdatedDate = src.HonorUpdatedDate,
         Season = src.Season,
         RankFallbackSeason = src.RankFallbackSeason,
         GameMode = src.GameMode,

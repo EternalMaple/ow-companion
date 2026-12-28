@@ -613,9 +613,12 @@ public sealed partial class FfmpegService
         Directory.CreateDirectory(outDir);
 
         var targetExt = GetExportExtension(req.Mode, sourceVideoPath);
+        var effectiveOutputName = string.IsNullOrWhiteSpace(req.OutputName)
+            ? BuildFallbackExportName(sourceVideoPath, req)
+            : req.OutputName;
         var outputPath = req.OutputToClipboard
-            ? ResolveTempOutputPath(outDir, req.OutputName, req.Overwrite, targetExt)
-            : ResolveOutputPath(outDir, req.OutputName, req.Overwrite, targetExt);
+            ? ResolveTempOutputPath(outDir, effectiveOutputName, req.Overwrite, targetExt)
+            : ResolveOutputPath(outDir, effectiveOutputName, req.Overwrite, targetExt);
         job.Status.OutputPath = outputPath;
 
         var needsFfmpeg = !string.Equals(req.Mode, "copy", StringComparison.OrdinalIgnoreCase) || HasTrim(req);
@@ -1437,6 +1440,35 @@ public sealed partial class FfmpegService
     {
         var crf = Math.Clamp(req.CustomCrf, 14, 36);
         return BuildEncodedVideoArgs(req, $"-preset fast -crf {crf}", "160k", BuildFpsArg(req.CustomFps), BuildScaleExpr(req.CustomResolution));
+    }
+
+    public static string BuildFallbackExportName(string sourceVideoPath, ExportRequest? req = null)
+    {
+        var parts = new List<string>(4);
+        var fileName = Path.GetFileName(sourceVideoPath);
+        var lastWrite = File.Exists(sourceVideoPath) ? File.GetLastWriteTime(sourceVideoPath) : DateTime.Now;
+        var mp4Info = File.Exists(sourceVideoPath) ? OverwatchMp4MetadataParser.TryParse(sourceVideoPath) : null;
+        var (nameHero, nameDate) = HeroParser.ParseFileName(fileName, lastWrite);
+
+        var hero = !string.IsNullOrWhiteSpace(mp4Info?.Hero) ? mp4Info.Hero : nameHero;
+        var map = mp4Info?.Map ?? string.Empty;
+        var dateStr = (mp4Info?.CapturedLocalTime ?? HeroParser.ParseCapturedTime(fileName, lastWrite))
+            .ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+        if (!string.IsNullOrWhiteSpace(hero)) parts.Add(hero);
+        if (!string.IsNullOrWhiteSpace(map)) parts.Add(map);
+        if (parts.Count > 0)
+        {
+            parts.Add(string.IsNullOrWhiteSpace(dateStr) ? nameDate : dateStr);
+            if (req?.Vertical9x16 == true) parts.Add("竖屏");
+            return string.Join("_", parts);
+        }
+
+        var stem = Path.GetFileNameWithoutExtension(fileName);
+        if (!string.IsNullOrWhiteSpace(stem))
+            return req?.Vertical9x16 == true ? $"{stem}_竖屏" : stem;
+
+        return $"OW_Highlight_{DateTime.Now:yyyyMMdd_HHmmss}";
     }
 
     public static string SanitizeFileName(string rawName, string extension = ".mp4")
