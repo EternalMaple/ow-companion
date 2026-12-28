@@ -433,10 +433,10 @@ internal static class Program
                 {
                     Ok = true,
                     HasUpdate = false,
-                    CurrentVersion = "1.5.2",
+                    CurrentVersion = "1.6.0",
                     Edition = "Lite",
-                    LatestVersion = "1.5.2",
-                    Message = "当前已是最新版本（v1.5.2 · Lite）"
+                    LatestVersion = "1.6.0",
+                    Message = "当前已是最新版本（v1.6.0 · Lite）"
                 }),
                 openPlayerWindow: req => capturedPlayerWindow = req);
             server.Start();
@@ -459,7 +459,7 @@ internal static class Program
                 var statusRoot = statusDoc.RootElement;
                 var appVersion = statusRoot.GetProperty("appVersion").GetString();
                 var appEdition = statusRoot.GetProperty("appEdition").GetString();
-                if (appVersion != "1.5.2" || appEdition is not ("Lite" or "Full"))
+                if (appVersion != "1.6.0" || appEdition is not ("Lite" or "Full"))
                     throw new InvalidOperationException($"Unexpected appVersion/appEdition in /api/status: {appVersion} / {appEdition}");
             }
 
@@ -473,8 +473,8 @@ internal static class Program
                 var uRoot = updateCheckDoc.RootElement;
                 if (!uRoot.GetProperty("ok").GetBoolean() ||
                     uRoot.GetProperty("hasUpdate").GetBoolean() ||
-                    uRoot.GetProperty("currentVersion").GetString() != "1.5.2" ||
-                    uRoot.GetProperty("message").GetString() != "当前已是最新版本（v1.5.2 · Lite）")
+                    uRoot.GetProperty("currentVersion").GetString() != "1.6.0" ||
+                    uRoot.GetProperty("message").GetString() != "当前已是最新版本（v1.6.0 · Lite）")
                     throw new InvalidOperationException($"POST /api/update/check response unexpected: {updateCheckJson}");
             }
 
@@ -2341,7 +2341,7 @@ internal static class Program
     {
         using var state = JsonDocument.Parse(http.GetStringAsync(baseUrl + "api/update/state").GetAwaiter().GetResult());
         if (state.RootElement.GetProperty("status").GetString() != "idle" ||
-            state.RootElement.GetProperty("currentVersion").GetString() != "1.5.2")
+            state.RootElement.GetProperty("currentVersion").GetString() != "1.6.0")
             throw new InvalidOperationException("GET /api/update/state failed.");
 
         using var ignore = http.PostAsJsonAsync(baseUrl + "api/update/ignore", new { version = "9.9.9" }).GetAwaiter().GetResult();
